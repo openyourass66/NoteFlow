@@ -53,7 +53,9 @@ def analyze_media(
             progress("正在解码音轨…")
         source = MediaInfo(vocals, 0, "pcm_s16le", "wav") if vocals is not None else media
         center_focus = bool(options and options.center_focus)
-        audio = normalize(source, directory, ffmpeg, cancel=cancel, center_focus=center_focus)
+        auto_center = melody_only and (options is None or options.lead_mode == "auto")
+        audio = normalize(source, directory, ffmpeg, cancel=cancel,
+                          center_focus=center_focus, auto_center=auto_center)
         check_cancelled(cancel)
         if progress:
             progress("正在识别音高…")

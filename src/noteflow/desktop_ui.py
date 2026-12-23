@@ -144,24 +144,10 @@ def _workflow_toolbar(w):
     w.pitch_range = ComboBox()
     w.pitch_range.addItem("默认音域", (36, 96))
     w.pitch_range.addItem("较高声部", (60, 96))
-    w.pitch_range.addItem("中音主旋律", (55, 79))
     w.pitch_range.addItem("较低声部", (36, 72))
-    w.pitch_range.addItem("自定义音域…", "custom")
     w.pitch_range.setAccessibleName("主旋律音域")
-    w.pitch_range.setToolTip("识别到错误声部时，可限定音域或自定义最低/最高音后重新生成。")
-    w.pitch_range.activated.connect(w._pitch_range_activated)
+    w.pitch_range.setToolTip("识别到错误声部时，可限定较高或较低音域后重新生成。")
     actions.addWidget(w.pitch_range)
-    w.lead_mode = ComboBox()
-    w.lead_mode.addItem("均衡提取", ("balanced", False))
-    w.lead_mode.addItem("高声部优先", ("top", False))
-    w.lead_mode.addItem("高声部+居中", ("top", True))
-    w.lead_mode.setAccessibleName("主旋律提取策略")
-    w.lead_mode.setToolTip(
-        "多声部干扰严重时：\n"
-        "• 高声部优先：抑制下方和弦与内声部和声，适合钢琴/古筝/吉他独奏及多乐器合奏\n"
-        "• 高声部+居中：额外抑制左右声道伴奏与和声，适合立体声流行歌/BGM"
-    )
-    actions.addWidget(w.lead_mode)
     w.generate_button = _button(actions, "生成简谱", w.generate, style="primary")
     w.generate_button.setToolTip("步骤 2：根据所选音轨识别主旋律 · Ctrl+G")
     toolbar.addWidget(w.workflow_actions, 1)

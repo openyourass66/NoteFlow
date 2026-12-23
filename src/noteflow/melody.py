@@ -63,7 +63,20 @@ def melody_events(frames, onsets, rms, times, midi_offset, *, isolated, cancel,
 
     # Smooth only frame-sized glitches; leave onset evidence intact.
     support = median_filter(frames, size=(3, 1), mode="nearest")
-    top_voice = bool(options and options.lead_mode == "top")
+    mode = options.lead_mode if options is not None else "balanced"
+    top_voice = mode == "top"
+    if mode == "auto" and frames.shape[1] > 12:
+        active_bins = support >= 0.35
+        active_frames = active_bins.any(axis=1)
+        if np.any(active_frames):
+            higher_any = np.maximum.accumulate(support[:, ::-1], axis=1)[:, ::-1]
+            higher_3 = np.concatenate((higher_any[:, 3:], np.zeros((len(support), 3))), axis=1)
+            poly_frames = (active_bins & (higher_3 >= 0.35)).any(axis=1)
+            poly_ratio = float(np.count_nonzero(poly_frames)) / float(np.count_nonzero(active_frames))
+            top_pitches = (frames.shape[1] - 1) - active_bins[poly_frames, ::-1].argmax(axis=1)
+            # Only lock onto the top voice when there is a real moving upper melody (>= 2 distinct pitches),
+            # never for a static bass overtone.
+            top_voice = poly_ratio >= 0.18 and len(np.unique(top_pitches)) >= 2
     if top_voice and frames.shape[1] > 12:
         # Skyline top-voice preference: suppress inner harmonies and lower chords
         # (>= 3 semitones below an active higher melody) even when louder than the lead.

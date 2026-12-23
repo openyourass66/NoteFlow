@@ -17,15 +17,14 @@ from PySide6.QtCore import QObject, QSettings, QSize, QStandardPaths, QThread, Q
 from PySide6.QtGui import QBrush, QColor
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
-    QApplication, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QInputDialog,
-    QListWidgetItem, QMainWindow, QMessageBox, QTableWidgetItem, QVBoxLayout,
+    QApplication, QFileDialog, QInputDialog, QListWidgetItem, QMainWindow, QMessageBox, QTableWidgetItem,
 )
 
 from .analysis import HEAVY_OVERLAP, AnalysisResult
 from .options import AnalysisOptions
 from .pipeline import run_pipeline
 from .desktop_settings import Tools, edit_tools, load_tools
-from .desktop_theme import COLORS, ComboBox, repolish
+from .desktop_theme import COLORS, repolish
 from .desktop_ui import build_interface, set_transport_paused
 from .errors import NoteFlowError
 from .export import AUTO_INSTRUMENT, GUZHENG_PROGRAM, PROGRAM_NAMES, PROGRAMS, export_score
@@ -117,7 +116,6 @@ class MainWindow(QMainWindow):
         self._dirty = False
         self._edited_notes = None
         self._uncertain_rows: list[int] = []
-        self._last_pitch_range_index = 0
         self._undo, self._redo = [], []
         self._analysis_vocals = False
         self._review_result = None
@@ -197,7 +195,6 @@ class MainWindow(QMainWindow):
         self.close_project_action.setEnabled(media_ready)
         self.analysis_input.setEnabled(media_ready)
         self.pitch_range.setEnabled(media_ready)
-        self.lead_mode.setEnabled(media_ready)
         self.recent_menu.menuAction().setEnabled(not self._closing)
         self.note_table.setEnabled(ready and not busy)
         has_selection = bool(self._selected_rows())
@@ -577,57 +574,6 @@ class MainWindow(QMainWindow):
         self.source_label.show()
         self.score_view.set_media_available(True)
 
-    def _midi_label(self, midi: int) -> str:
-        names = ("C", "C♯", "D", "E♭", "E", "F", "F♯", "G", "A♭", "A", "B♭", "B")
-        return f"{names[midi % 12]}{midi // 12 - 1}"
-
-    def _pitch_range_activated(self, index: int):
-        data = self.pitch_range.itemData(index)
-        if data != "custom":
-            self._last_pitch_range_index = index
-            return
-        previous = self.pitch_range.itemData(self._last_pitch_range_index)
-        cur_min, cur_max = previous if isinstance(previous, tuple) else (36, 96)
-        dialog = QDialog(self)
-        dialog.setWindowTitle("自定义主旋律音域")
-        layout = QVBoxLayout(dialog)
-        form = QFormLayout()
-        low_box, high_box = ComboBox(), ComboBox()
-        for midi in range(21, 109):
-            label = f"{self._midi_label(midi)}（MIDI {midi}）"
-            low_box.addItem(label, midi)
-            high_box.addItem(label, midi)
-        low_box.setCurrentIndex(max(0, low_box.findData(cur_min)))
-        high_box.setCurrentIndex(max(0, high_box.findData(cur_max)))
-        low_box.setMinimumHeight(34)
-        high_box.setMinimumHeight(34)
-        form.addRow("最低音", low_box)
-        form.addRow("最高音", high_box)
-        layout.addLayout(form)
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("应用音域")
-        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
-        buttons.accepted.connect(dialog.accept)
-        buttons.rejected.connect(dialog.reject)
-        layout.addWidget(buttons)
-        if dialog.exec() != QDialog.DialogCode.Accepted:
-            self.pitch_range.setCurrentIndex(self._last_pitch_range_index)
-            return
-        low, high = low_box.currentData(), high_box.currentData()
-        if low >= high:
-            self._status("自定义音域无效：最低音必须低于最高音。", level="error")
-            self.pitch_range.setCurrentIndex(self._last_pitch_range_index)
-            return
-        custom = (low, high)
-        existing = next((i for i in range(self.pitch_range.count())
-                         if isinstance(self.pitch_range.itemData(i), tuple)
-                         and tuple(self.pitch_range.itemData(i)) == custom), -1)
-        if existing < 0:
-            self.pitch_range.addItem(f"{self._midi_label(low)}–{self._midi_label(high)}", custom)
-            existing = self.pitch_range.count() - 1
-        self.pitch_range.setCurrentIndex(existing)
-        self._last_pitch_range_index = existing
-
     def generate(self):
         selected = self.analysis_input.currentData()
         if self.media is None or self._thread is not None or selected is None:
@@ -639,15 +585,12 @@ class MainWindow(QMainWindow):
             return
         media, tools, workdir, existing_stems = self.media, self.tools, self.workdir, self.stems
         native_tracks = self.native_tracks
-        pitch_data = self.pitch_range.currentData()
-        minimum, maximum = pitch_data if isinstance(pitch_data, tuple) else (36, 96)
+        minimum, maximum = self.pitch_range.currentData()
         if selected == "bass" and minimum == 36:
             minimum = 21
-        lead_mode, center_focus = self.lead_mode.currentData() or ("balanced", False)
         vocal = selected == "vocals" or (selected == "original" and self.analysis is not None
                                         and self._analysis_vocals and self._review_stem() is None)
-        options = AnalysisOptions("vocal" if vocal else "instrument", minimum, maximum, selected,
-                                  lead_mode=lead_mode, center_focus=center_focus)
+        options = AnalysisOptions("vocal" if vocal else "instrument", minimum, maximum, selected)
         self._revision += 1
         revision = self._revision
 
@@ -1011,11 +954,9 @@ class MainWindow(QMainWindow):
         self._redo.clear()
         self._dirty = self._analysis_vocals = False
         self._refresh_tracks()
-        while self.pitch_range.count() > 5:
-            self.pitch_range.removeItem(5)
+        while self.pitch_range.count() > 3:
+            self.pitch_range.removeItem(3)
         self.pitch_range.setCurrentIndex(0)
-        self._last_pitch_range_index = 0
-        self.lead_mode.setCurrentIndex(0)
         self.source_label.hide()
         self.calibration_toggle.setChecked(False)
         self.score_view.set_header("", "")
@@ -1116,15 +1057,11 @@ class MainWindow(QMainWindow):
             if options.track == "bass" and pitch_range in ((21, 96), (21, 72)):
                 pitch_range = (36, options.pitch_max)
             index = next((i for i in range(self.pitch_range.count())
-                          if isinstance(self.pitch_range.itemData(i), tuple)
-                          and tuple(self.pitch_range.itemData(i)) == pitch_range), -1)
+                          if tuple(self.pitch_range.itemData(i)) == pitch_range), -1)
             if index < 0:
-                self.pitch_range.addItem(f"{self._midi_label(options.pitch_min)}–{self._midi_label(options.pitch_max)}", pitch_range)
+                self.pitch_range.addItem(f"MIDI {options.pitch_min}–{options.pitch_max}", pitch_range)
                 index = self.pitch_range.count() - 1
             self.pitch_range.setCurrentIndex(index)
-            self._last_pitch_range_index = index
-            lead_index = self.lead_mode.findData((options.lead_mode, options.center_focus))
-            self.lead_mode.setCurrentIndex(max(0, lead_index))
             if project.score:
                 self._publish_score(project.score)
             self._dirty = False

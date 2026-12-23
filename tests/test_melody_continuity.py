@@ -94,11 +94,12 @@ def test_top_voice_mode_locks_onto_melody_over_louder_harmony_and_chords():
     frames[:60, 19] = .62   # MIDI 67 (actual top melody)
     frames[60:, 14] = .90   # MIDI 62 (louder harmony)
     frames[60:, 21] = .64   # MIDI 69 (actual top melody)
-    top_opts = AnalysisOptions(lead_mode="top")
+    # Default automatic mode (zero manual configuration) must detect polyphony and extract the top melody.
+    auto_opts = AnalysisOptions()
     for isolated in (False, True):
         events = melody_events(frames, np.zeros_like(frames), np.full(120, 0.2),
                                np.arange(121) * 0.01, 48, isolated=isolated,
-                               cancel=None, options=top_opts)
+                               cancel=None, options=auto_opts)
         assert [p for _, _, p, _ in events] == [67, 69]
 
 
