@@ -11,9 +11,13 @@ from .media import MediaInfo, decode_original
 from .process import check_cancelled, run_tool
 
 MODEL = "htdemucs"
+MODEL_6S = "htdemucs_6s"
+DEMUCS_MODELS = (MODEL, MODEL_6S)
 STEM_RATE = 44100
-STEM_LABELS = {"vocals": "人声", "bass": "贝斯", "drums": "鼓",
-               "other": "其他乐器", "accompaniment": "伴奏"}
+STEM_LABELS = {"vocals": "人声", "piano": "钢琴", "guitar": "吉他",
+               "bass": "贝斯", "drums": "鼓", "other": "其他乐器", "accompaniment": "伴奏"}
+FOUR_STEM_KEYS = frozenset({"vocals", "bass", "drums", "other", "accompaniment"})
+SIX_STEM_KEYS = frozenset(STEM_LABELS)
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,16 +27,21 @@ class Stems:
     bass: Path | None = None
     drums: Path | None = None
     other: Path | None = None
+    guitar: Path | None = None
+    piano: Path | None = None
 
     def tracks(self) -> dict[str, Path]:
         return {name: path for name in STEM_LABELS if (path := getattr(self, name)) is not None}
 
 
 def separate(media: MediaInfo, destination: Path, *, python: str, ffmpeg: str = "ffmpeg",
-             cancel: Event | None = None, device: str = "auto", full: bool = False) -> Stems:
+             cancel: Event | None = None, device: str = "auto", full: bool = False,
+             model: str = MODEL) -> Stems:
     """Publish the validated stems together into a new directory owned by the caller."""
     if not python:
         raise NoteFlowError("TOOL_NOT_FOUND", "separate", "请在工具设置中选择已安装 Demucs 的 Python。")
+    if model not in DEMUCS_MODELS:
+        model = MODEL
     destination = destination.resolve()
     with TemporaryDirectory(prefix="split-", dir=destination.parent) as directory:
         work = Path(directory)
@@ -44,18 +53,25 @@ def separate(media: MediaInfo, destination: Path, *, python: str, ffmpeg: str = 
                                  ("-I", "-c", "import torch; print('cuda' if torch.cuda.is_available() else 'cpu')"), cancel)
             device = available.decode().strip()
         run_tool(python, "separate", 900, (
-            "-I", "-m", "demucs.separate", "-n", MODEL, "-d", device, "--shifts", "0",
+            "-I", "-m", "demucs.separate", "-n", model, "-d", device, "--shifts", "0",
             *(() if full else ("--two-stems", "vocals")),
             "--filename", "{stem}.{ext}", "-o", str(work), str(mix),
         ), cancel)
-        output = work / MODEL
+        output = work / model
         names = {"vocals": "vocals", "accompaniment": "no_vocals"}
         if full:
-            names.update(bass="bass", drums="drums", other="other")
-            run_tool(ffmpeg, "separate", 90, (
+            mix_stems = ["bass", "drums", "other"]
+            if model == MODEL_6S:
+                mix_stems.extend(("guitar", "piano"))
+            for stem_name in mix_stems:
+                names[stem_name] = stem_name
+            mix_inputs = []
+            for stem_name in mix_stems:
+                mix_inputs.extend(("-i", str(output / f"{stem_name}.wav")))
+            run_tool(ffmpeg, "separate", 180, (
                 "-nostdin", "-v", "error", "-xerror",
-                "-i", str(output / "bass.wav"), "-i", str(output / "drums.wav"), "-i", str(output / "other.wav"),
-                "-filter_complex", "amix=inputs=3:normalize=0,alimiter=limit=0.99:level=false:latency=true",
+                *mix_inputs,
+                "-filter_complex", f"amix=inputs={len(mix_stems)}:normalize=0,alimiter=limit=0.99:level=false:latency=true",
                 "-c:a", "pcm_s16le", str(output / "no_vocals.wav"),
             ), cancel)
         try:

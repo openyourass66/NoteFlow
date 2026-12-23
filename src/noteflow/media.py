@@ -144,9 +144,54 @@ def decode_original(info: MediaInfo, target: Path, ffmpeg: str, cancel: Event | 
     return target
 
 
+def _extract_center_wav(stereo_path: Path, mono_path: Path) -> tuple[float, bool]:
+    """Suppress wide stereo accompaniment/harmonies via spectral Mid/Side masking."""
+    import librosa
+    import numpy as np
+
+    with wave.open(str(stereo_path), "rb") as wav:
+        frames = wav.getnframes()
+        if (wav.getnchannels(), wav.getsampwidth(), wav.getframerate()) != (2, 2, SAMPLE_RATE):
+            raise ValueError("Unexpected stereo PCM format")
+        duration = frames / SAMPLE_RATE
+        _check_duration(duration, "decode")
+        raw = wav.readframes(frames)
+        if len(raw) != frames * 4:
+            raise ValueError("Truncated stereo PCM data")
+    samples = np.frombuffer(raw, dtype="<i2").astype(np.float32).reshape(-1, 2) / 32768.0
+    left, right = samples[:, 0], samples[:, 1]
+    mid = 0.5 * (left + right)
+    side = 0.5 * (left - right)
+    if float(np.max(np.abs(side))) > 1e-4 and len(mid) >= 2048:
+        stft_mid = librosa.stft(mid, n_fft=2048, hop_length=512)
+        stft_side = librosa.stft(side, n_fft=2048, hop_length=512)
+        mid_power = np.abs(stft_mid) ** 2
+        side_power = np.abs(stft_side) ** 2
+        mask = np.maximum(0.08, mid_power / (mid_power + 2.5 * side_power + 1e-10))
+        focused = librosa.istft(stft_mid * mask, hop_length=512, length=len(mid))
+    else:
+        focused = mid
+    pcm = np.clip(np.round(focused * 32767.0), -32768, 32767).astype("<i2")
+    with wave.open(str(mono_path), "wb") as out:
+        out.setparams((1, 2, SAMPLE_RATE, 0, "NONE", "not compressed"))
+        out.writeframes(pcm.tobytes())
+    return duration, bool(np.any(pcm))
+
+
 def normalize(info: MediaInfo, workdir: Path, ffmpeg: str = "ffmpeg", *,
-              cancel: Event | None = None, filename: str = "analysis.wav") -> AudioAsset:
+              cancel: Event | None = None, filename: str = "analysis.wav",
+              center_focus: bool = False) -> AudioAsset:
     wav_path = workdir / filename
+    if center_focus:
+        stereo_path = workdir / f"stereo-{filename}"
+        _decode_pcm(info, stereo_path, ffmpeg, cancel, channels=2, sample_rate=SAMPLE_RATE)
+        try:
+            duration, has_signal = _extract_center_wav(stereo_path, wav_path)
+        except (OSError, EOFError, ValueError, wave.Error) as exc:
+            raise NoteFlowError("DECODE_FAILED", "decode", "无法提取居中主旋律音频。") from exc
+        finally:
+            stereo_path.unlink(missing_ok=True)
+        return AudioAsset(wav_path, duration, has_signal)
     _decode_pcm(info, wav_path, ffmpeg, cancel, channels=1, sample_rate=SAMPLE_RATE)
     try:
         with wave.open(str(wav_path), "rb") as wav:

@@ -10,11 +10,13 @@ from .options import AnalysisOptions
 from .process import check_cancelled
 
 
-def _pitch_path(frames, onsets, rest_scores, cancel):
+def _pitch_path(frames, onsets, rest_scores, cancel, *, top_voice=False):
     count, rest = frames.shape
     distance = np.abs(np.arange(rest)[:, None] - np.arange(rest))
     costs = np.zeros((rest + 1, rest + 1), dtype=np.float32)
-    costs[:rest, :rest] = 1.5 + np.minimum(0.12 * distance, 1.8)
+    leap_slope = 0.16 if top_voice else 0.12
+    leap_cap = 2.4 if top_voice else 1.8
+    costs[:rest, :rest] = (1.65 if top_voice else 1.5) + np.minimum(leap_slope * distance, leap_cap)
     costs[:rest, rest] = 1.2
     costs[rest, :rest] = 1.5
     states = np.arange(rest + 1)
@@ -61,7 +63,27 @@ def melody_events(frames, onsets, rms, times, midi_offset, *, isolated, cancel,
 
     # Smooth only frame-sized glitches; leave onset evidence intact.
     support = median_filter(frames, size=(3, 1), mode="nearest")
-    if not isolated and frames.shape[1] > 24:
+    top_voice = bool(options and options.lead_mode == "top")
+    if top_voice and frames.shape[1] > 12:
+        # Skyline top-voice preference: suppress inner harmonies and lower chords
+        # (>= 3 semitones below an active higher melody) even when louder than the lead.
+        higher_any = np.maximum.accumulate(support[:, ::-1], axis=1)[:, ::-1]
+        higher_3 = np.concatenate((higher_any[:, 3:], np.zeros((len(support), 3))), axis=1)
+        upper_strength = np.clip((higher_3 - 0.28) / 0.32, 0, 1)
+        support = support * (1.0 - 0.74 * upper_strength)
+        # Track the local register of the highest active voice (not the globally loudest bass/chord).
+        active_top = frames >= 0.34
+        has_top = active_top.any(axis=1)
+        if np.any(has_top):
+            top_bins = (frames.shape[1] - 1) - active_top[:, ::-1].argmax(axis=1).astype(float)
+            indices = np.arange(len(support))
+            top_bins = np.interp(indices, indices[has_top], top_bins[has_top])
+            window = max(3, round(3.0 / dt) | 1)
+            center = median_filter(top_bins, size=window, mode="nearest")
+            below = np.maximum(center[:, None] - np.arange(frames.shape[1])[None, :], 0)
+            above = np.maximum(np.arange(frames.shape[1])[None, :] - center[:, None], 0)
+            support *= np.maximum(0.28, np.exp(-0.18 * np.maximum(below - 5, 0) - 0.08 * np.maximum(above - 12, 0)))
+    elif not isolated and frames.shape[1] > 24:
         active = frames >= 0.30
         higher = np.maximum.accumulate(frames[:, ::-1], axis=1)[:, ::-1]
         higher = np.concatenate((higher[:, 7:], np.zeros((len(frames), 7))), axis=1)
@@ -82,7 +104,7 @@ def melody_events(frames, onsets, rms, times, midi_offset, *, isolated, cancel,
     quiet_level = max(1e-8, 0.035 * float(np.quantile(rms, 0.95)))
     quiet = np.clip(1 - rms / quiet_level, 0, 1)
     rest_scores = 0.30 + 0.60 * quiet
-    path = _pitch_path(support, onsets, rest_scores, cancel)
+    path = _pitch_path(support, onsets, rest_scores, cancel, top_voice=top_voice)
     rest = frames.shape[1]
 
     # Bridge a short confidence hole only in the SAME pitch, with acoustic

@@ -12,6 +12,8 @@ class AnalysisOptions:
     pitch_min: int = 36
     pitch_max: int = 96
     source: str = "auto"
+    lead_mode: str = "balanced"
+    center_focus: bool = False
 
     def __post_init__(self):
         if self.target not in ("instrument", "vocal"):
@@ -22,6 +24,10 @@ class AnalysisOptions:
         if (type(self.pitch_min) is not int or type(self.pitch_max) is not int
                 or not 21 <= self.pitch_min < self.pitch_max <= 108):
             raise ValueError("音域须在 MIDI 21–108 内，最低音应小于最高音。")
+        if self.lead_mode not in ("balanced", "top"):
+            raise ValueError("请选择有效的主旋律提取策略。")
+        if type(self.center_focus) is not bool:
+            raise ValueError("中置主旋律开关无效。")
 
     @property
     def track(self) -> str:

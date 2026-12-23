@@ -11,6 +11,9 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
+from .desktop_theme import ComboBox
+from .separation import DEMUCS_MODELS, MODEL, MODEL_6S
+
 
 @dataclass(frozen=True, slots=True)
 class Tools:
@@ -20,6 +23,7 @@ class Tools:
     soundfont: str = ""
     demucs_python: str = ""
     pitch_python: str = ""
+    demucs_model: str = MODEL
 
 
 def _tool_directories() -> tuple[Path, ...]:
@@ -61,6 +65,8 @@ def load_tools(settings: QSettings) -> Tools:
         if name in ("ffmpeg", "ffprobe", "fluidsynth", "demucs_python") and configured.lower() in ("", name, f"{name}.exe"):
             configured = fallback
         values[name] = os.environ.get(f"NOTEFLOW_{name.upper()}") or configured
+    model = os.environ.get("NOTEFLOW_DEMUCS_MODEL") or settings.value("tools/demucs_model", defaults.demucs_model, str)
+    values["demucs_model"] = model if model in DEMUCS_MODELS else MODEL
     return Tools(**values)
 
 
@@ -97,6 +103,14 @@ def edit_tools(parent: QWidget, settings: QSettings, tools: Tools) -> Tools:
         row.addWidget(browse)
         form.addRow(label, row)
 
+    model_picker = ComboBox()
+    model_picker.setMinimumHeight(36)
+    model_picker.setAccessibleName("分轨模型")
+    model_picker.addItem("4 轨标准（htdemucs · 人声 / 贝斯 / 鼓 / 其他）", MODEL)
+    model_picker.addItem("6 轨精细（htdemucs_6s · 额外分离钢琴与吉他）", MODEL_6S)
+    model_picker.setCurrentIndex(max(0, model_picker.findData(tools.demucs_model)))
+    form.addRow("分轨模型", model_picker)
+
     buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
     buttons.accepted.connect(dialog.accept)
     buttons.rejected.connect(dialog.reject)
@@ -106,6 +120,7 @@ def edit_tools(parent: QWidget, settings: QSettings, tools: Tools) -> Tools:
     result = {name: edit.text().strip() for name, edit in edits.items()}
     for name in ("ffmpeg", "ffprobe", "fluidsynth"):
         result[name] = result[name] or name
+    result["demucs_model"] = model_picker.currentData() or MODEL
     for name, value in result.items():
         settings.setValue(f"tools/{name}", value)
     return Tools(**result)

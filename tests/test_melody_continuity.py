@@ -83,3 +83,48 @@ def test_decoder_obeys_cancellation():
     with pytest.raises(Cancelled):
         melody_events(np.ones((100, 25)), np.zeros((100, 25)), np.ones(100),
                       np.arange(101) * .01, 48, isolated=True, cancel=cancel)
+
+
+def test_top_voice_mode_locks_onto_melody_over_louder_harmony_and_chords():
+    # Lower accompaniment/harmony (MIDI 64 & 60) is louder than the top lead (MIDI 67 -> 69),
+    # and only 3-4 semitones below. Top-voice mode must still extract the top melody.
+    frames = np.full((120, 36), .02)
+    frames[:60, 12] = .92   # MIDI 60 (louder chord root)
+    frames[:60, 16] = .88   # MIDI 64 (louder 3rd below lead)
+    frames[:60, 19] = .62   # MIDI 67 (actual top melody)
+    frames[60:, 14] = .90   # MIDI 62 (louder harmony)
+    frames[60:, 21] = .64   # MIDI 69 (actual top melody)
+    top_opts = AnalysisOptions(lead_mode="top")
+    for isolated in (False, True):
+        events = melody_events(frames, np.zeros_like(frames), np.full(120, 0.2),
+                               np.arange(121) * 0.01, 48, isolated=isolated,
+                               cancel=None, options=top_opts)
+        assert [p for _, _, p, _ in events] == [67, 69]
+
+
+def test_center_focus_suppresses_hard_panned_accompaniment(tmp_path):
+    import wave
+    from noteflow.media import SAMPLE_RATE, _extract_center_wav
+
+    t = np.arange(SAMPLE_RATE) / SAMPLE_RATE
+    lead = 0.25 * np.sin(2 * np.pi * 523.25 * t)       # centered C5
+    side_chord = 0.50 * np.sin(2 * np.pi * 220.0 * t)  # hard-panned A3 on left only
+    left = lead + side_chord
+    right = lead
+    stereo = np.stack((left, right), axis=1)
+    pcm = np.clip(np.round(stereo * 32767), -32768, 32767).astype("<i2")
+    stereo_path = tmp_path / "stereo.wav"
+    mono_path = tmp_path / "focused.wav"
+    with wave.open(str(stereo_path), "wb") as wav:
+        wav.setparams((2, 2, SAMPLE_RATE, 0, "NONE", "not compressed"))
+        wav.writeframes(pcm.tobytes())
+
+    duration, has_signal = _extract_center_wav(stereo_path, mono_path)
+    assert has_signal and duration == pytest.approx(1.0, abs=0.01)
+    with wave.open(str(mono_path), "rb") as wav:
+        out = np.frombuffer(wav.readframes(wav.getnframes()), dtype="<i2").astype(float) / 32768.0
+    spectrum = np.abs(np.fft.rfft(out))
+    freqs = np.fft.rfftfreq(len(out), 1 / SAMPLE_RATE)
+    lead_energy = spectrum[np.argmin(np.abs(freqs - 523.25))]
+    side_energy = spectrum[np.argmin(np.abs(freqs - 220.0))]
+    assert lead_energy > side_energy * 2.5

@@ -21,7 +21,7 @@ from .options import AnalysisOptions, UncertainRegion
 from .process import check_cancelled
 from .rhythm import BeatEstimate
 from .score import Score, ScoreSettings, build_score
-from .separation import STEM_LABELS, Stems
+from .separation import FOUR_STEM_KEYS, SIX_STEM_KEYS, STEM_LABELS, Stems
 
 
 @dataclass(frozen=True)
@@ -134,7 +134,7 @@ def load_project(path: Path, directory: Path, cancel: Event | None = None) -> Pr
             else:
                 stem_names = set(data["stems"])
                 native_count, selected = data["native_tracks"], data["selected_track"]
-                if (stem_names and stem_names not in (legacy_stems, set(STEM_LABELS))
+                if (stem_names and stem_names not in (legacy_stems, FOUR_STEM_KEYS, SIX_STEM_KEYS)
                         or type(native_count) is not int or not 0 <= native_count <= len(members) - 2
                         or (stem_names and native_count)):
                     raise ValueError("Invalid project track list")

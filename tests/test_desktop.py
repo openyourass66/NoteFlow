@@ -509,7 +509,7 @@ def test_desktop_can_preview_stems_and_transcribe_only_vocals(app, window, tmp_p
     assert window.stems is not None, window.status.text()
     assert not window.generate_button.isEnabled() and not window.preview_track_button.isEnabled()
     stems = window.stems
-    for track in ("vocals", "bass", "drums", "other", "accompaniment"):
+    for track in stems.tracks():
         select_track(window, track)
         window.preview_track_button.click()
     assert played == [(path, desktop.STEM_LABELS[name]) for name, path in stems.tracks().items()]
@@ -551,7 +551,7 @@ def test_desktop_can_preview_stems_and_transcribe_only_vocals(app, window, tmp_p
     assert window._analysis_vocals and window.analysis_input.currentData() == "vocals"
     assert window.analysis.options.source == "vocals" and window._review_stem() == window.stems.vocals
     assert window.stems.tracks().keys() == stems.tracks().keys()
-    assert window.pitch_range.count() == 3 and window.pitch_range.currentIndex() == 0
+    assert window.pitch_range.count() == 5 and window.pitch_range.currentIndex() == 0
     restored = window.stems
     window.open_source(source)
     wait_for(app, lambda: window._thread is None)
