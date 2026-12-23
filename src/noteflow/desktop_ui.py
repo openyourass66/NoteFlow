@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (
 
 from .desktop_theme import COLORS, ICON_SIZE, ComboBox, apply_theme, icon
 from .export import AUTO_INSTRUMENT, PROGRAMS
-from .media import MEDIA_SUFFIXES
+from .media import MAX_SECONDS, MEDIA_SUFFIXES
 from .score import BPM_MAX, BPM_MIN, KEYS
 from .score_view import ScoreView
 
@@ -211,7 +211,7 @@ def _start_page(w):
     title = QLabel("从音频生成简谱")
     title.setObjectName("startTitle")
     content.addWidget(title)
-    hint = QLabel("将音频或视频拖入窗口，或从本地选择文件")
+    hint = QLabel("将音频、视频或 .noteflow 项目拖入窗口，或从本地选择文件")
     hint.setObjectName("hint")
     content.addWidget(hint)
     content.addSpacing(7)
@@ -221,7 +221,8 @@ def _start_page(w):
     w.start_open_project = _button(actions, "打开项目", w.choose_project, height=38, glyph="folder")
     actions.addStretch()
     content.addLayout(actions)
-    formats = QLabel(" · ".join(suffix[1:].upper() for suffix in MEDIA_SUFFIXES) + "  |  最大 1 GB · 120 秒")
+    limit_label = f"{MAX_SECONDS // 60} 分钟" if MAX_SECONDS % 60 == 0 else f"{MAX_SECONDS} 秒"
+    formats = QLabel(" · ".join(suffix[1:].upper() for suffix in MEDIA_SUFFIXES) + f"  |  最大 1 GB · {limit_label}")
     formats.setObjectName("caption")
     content.addWidget(formats)
 

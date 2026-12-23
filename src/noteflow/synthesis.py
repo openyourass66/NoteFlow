@@ -64,7 +64,7 @@ def render_preview(
         with TemporaryDirectory(prefix="midi-", dir=target.parent) as directory:
             midi_path = Path(directory) / "preview.mid"
             write_midi(score, program, midi_path, original_timing=original_timing)
-            run_tool(fluidsynth, "render", 90, (
+            run_tool(fluidsynth, "render", 180, (
                 "-ni", "-r", "44100", "-T", "wav", "-F", str(target), str(soundfont), str(midi_path),
             ), cancel)
         with wave.open(str(target), "rb") as audio:

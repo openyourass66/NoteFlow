@@ -118,6 +118,8 @@ def test_melody_analysis_recovers_lead_from_basic_pitch_frames(tmp_path, tools, 
     ("long", "INPUT_LIMIT", "probe"), ("silence", "NO_NOTES", "transcribe"),
 ])
 def test_invalid_media_returns_specific_errors(samples, tools, monkeypatch, kind, code, stage):
+    if kind == "long":
+        monkeypatch.setattr(media, "MAX_SECONDS", 120)
     def load_model():
         pytest.fail("Invalid or silent media must be rejected before loading the model")
 
@@ -134,13 +136,16 @@ def test_input_size_is_checked_before_probing(samples, monkeypatch):
     assert error.value.code == "INPUT_LIMIT"
 
 
-def test_exact_length_limit(samples, tools, tmp_path):
+def test_exact_length_limit(samples, tools, tmp_path, monkeypatch):
+    assert media.MAX_SECONDS == 600
+    monkeypatch.setattr(media, "MAX_SECONDS", 120)
     info = media.probe(samples["boundary"], tools["ffprobe"])
     asset = media.normalize(info, tmp_path, tools["ffmpeg"])
     assert asset.duration_s == 120
 
 
-def test_decode_checks_length_when_probe_duration_was_unknown(samples, tools, tmp_path):
+def test_decode_checks_length_when_probe_duration_was_unknown(samples, tools, tmp_path, monkeypatch):
+    monkeypatch.setattr(media, "MAX_SECONDS", 120)
     info = media.MediaInfo(samples["long"], 0, "pcm_s16le", "wav")
     with pytest.raises(NoteFlowError) as error:
         media.normalize(info, tmp_path, tools["ffmpeg"])

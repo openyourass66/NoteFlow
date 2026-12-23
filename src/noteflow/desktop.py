@@ -29,7 +29,7 @@ from .desktop_ui import build_interface, set_transport_paused
 from .errors import NoteFlowError
 from .export import AUTO_INSTRUMENT, GUZHENG_PROGRAM, PROGRAM_NAMES, PROGRAMS, export_score
 from .instruments import choose_program
-from .media import MEDIA_SUFFIXES, MediaInfo, decode_original, native_track_index, probe_tracks
+from .media import MAX_SECONDS, MEDIA_SUFFIXES, MediaInfo, decode_original, native_track_index, probe_tracks
 from .process import Cancelled, check_cancelled
 from .project import Project, load_project, save_project
 from .notes import NoteEvent
@@ -412,16 +412,32 @@ class MainWindow(QMainWindow):
     def _review_stem(self):
         return self.stems.tracks().get(self.analysis.options.track) if self.stems else None
 
+    def _default_dir(self, key: str, fallback: Path | None = None) -> str:
+        saved = self.settings.value(f"paths/{key}", "", str)
+        if saved and Path(saved).is_dir():
+            return saved
+        if fallback is not None and fallback.is_dir():
+            return str(fallback)
+        return ""
+
+    def _remember_dir(self, key: str, path: Path) -> None:
+        folder = path if path.is_dir() else path.parent
+        if folder.is_dir():
+            self.settings.setValue(f"paths/{key}", str(folder.resolve()))
+
     def choose_review_report(self):
         if self.score is None or self._thread is not None:
             return
-        selected, _ = QFileDialog.getOpenFileName(self, "导入对应乐谱的复核记录", "", "JSON (*.json)")
+        selected, _ = QFileDialog.getOpenFileName(
+            self, "导入对应乐谱的复核记录", self._default_dir("report"), "JSON (*.json)"
+        )
         if not selected:
             return
+        self._remember_dir("report", Path(selected))
         try:
             self._review_result = load_report(Path(selected), self.score.melody, self.analysis.duration_s)
         except ValueError as error:
-            self._status(str(error))
+            self._status(str(error), level="error")
             return
         self._sync_controls()
         self.show_review_report()
@@ -473,14 +489,20 @@ class MainWindow(QMainWindow):
 
     def choose_source(self):
         patterns = " ".join(f"*{suffix}" for suffix in MEDIA_SUFFIXES)
-        selected, _ = QFileDialog.getOpenFileName(self, "选择本地媒体", "", f"媒体文件 ({patterns})")
+        selected, _ = QFileDialog.getOpenFileName(
+            self, "选择本地媒体", self._default_dir("media"), f"媒体文件 ({patterns})"
+        )
         if selected:
-            self.open_source(Path(selected))
+            chosen = Path(selected)
+            self._remember_dir("media", chosen)
+            self.open_source(chosen)
 
     def dragEnterEvent(self, event):
         urls = event.mimeData().urls()
         if len(urls) == 1 and urls[0].isLocalFile() and not self._closing:
-            event.acceptProposedAction()
+            path = Path(urls[0].toLocalFile())
+            if path.is_file() and path.suffix.lower() in (*MEDIA_SUFFIXES, ".noteflow"):
+                event.acceptProposedAction()
 
     def dropEvent(self, event):
         urls = event.mimeData().urls()
@@ -682,9 +704,8 @@ class MainWindow(QMainWindow):
             stems = replace(stems, vocals=self.stems.vocals, accompaniment=self.stems.accompaniment)
         self.stems = stems
         self._refresh_tracks(self.analysis_input.currentData())
-        if self.project_path is not None:
-            self._mark_dirty()
-        self._status("分轨已就绪，选择要识别的音轨，可先试听再生成简谱。")
+        self._mark_dirty()
+        self._status("分轨已就绪，选择要识别的音轨，可先试听再生成简谱。", level="success")
 
     def _clear_stems(self):
         self.stems = None
@@ -838,13 +859,16 @@ class MainWindow(QMainWindow):
         if self.score is None or self._thread is not None:
             return
         suffix = ".mid" if midi else ".txt"
+        default_dir = self._default_dir("export", self.project_path.parent if self.project_path else self.media.path.parent)
+        default_name = str(Path(default_dir) / (Path(self.source_name).stem + suffix)) if default_dir else (Path(self.source_name).stem + suffix)
         destination, _ = QFileDialog.getSaveFileName(
-            self, "导出 MIDI" if midi else "导出简谱文本", self.media.path.stem + suffix,
+            self, "导出 MIDI" if midi else "导出简谱文本", default_name,
             "MIDI (*.mid *.midi)" if midi else "文本 (*.txt)",
             options=QFileDialog.Option.DontConfirmOverwrite,
         )
         if not destination:
             return
+        self._remember_dir("export", Path(destination))
         path = Path(destination)
         extensions = {".mid", ".midi"} if midi else {".txt"}
         if path.suffix.lower() not in extensions:
@@ -970,16 +994,32 @@ class MainWindow(QMainWindow):
         self.settings.setValue("projects/recent", [path] + [p for p in paths if p != path][:7])
         self._load_recent()
 
+    def _forget_recent(self, path: Path):
+        paths = self.settings.value("projects/recent", [], list)
+        target = str(path.resolve()) if path.exists() else str(path)
+        cleaned = [p for p in paths if p != target and p != str(path)]
+        if len(cleaned) != len(paths):
+            self.settings.setValue("projects/recent", cleaned)
+            self._load_recent()
+
     def choose_project(self):
-        path, _ = QFileDialog.getOpenFileName(self, "打开项目", "", "NoteFlow 项目 (*.noteflow)")
+        path, _ = QFileDialog.getOpenFileName(
+            self, "打开项目", self._default_dir("project"), "NoteFlow 项目 (*.noteflow)"
+        )
         if path:
-            self.open_source(Path(path))
+            chosen = Path(path)
+            self._remember_dir("project", chosen)
+            self.open_source(chosen)
 
     def _open_project(self, path):
+        if not path.is_file():
+            self._forget_recent(path)
+            self._status(f"找不到项目文件「{path.name}」（可能已移动或删除），已从最近项目中移除。", level="error")
+            return
         try:
             self._loading_workspace = TemporaryDirectory(prefix="project-", dir=self.workdir, ignore_cleanup_errors=True)
         except OSError:
-            self._status("无法创建项目工作目录，请检查磁盘空间。")
+            self._status("无法创建项目工作目录，请检查磁盘空间。", level="error")
             return
         directory = Path(self._loading_workspace.name)
 
@@ -992,7 +1032,9 @@ class MainWindow(QMainWindow):
             self.project_path = path.resolve()
             self._edited_notes = project.edited_notes
             self._analysis_vocals = project.vocal_score
+            self.instrument.blockSignals(True)
             self.instrument.setCurrentText(project.instrument)
+            self.instrument.blockSignals(False)
             options = project.analysis.options if project.analysis else AnalysisOptions()
             self._refresh_tracks(project.selected_track)
             pitch_range = (options.pitch_min, options.pitch_max)
@@ -1009,8 +1051,9 @@ class MainWindow(QMainWindow):
             self._dirty = False
             self._show_media(self.analysis.duration_s if self.analysis else self.media.duration_s)
             self._update_title()
+            self._remember_dir("project", path)
             self._remember_project(path)
-            self._status("项目已恢复，可以继续编辑和试听。")
+            self._status("项目已恢复，可以继续编辑和试听。", level="success")
 
         self._start("正在打开项目…", lambda cancel, _: load_project(path, directory, cancel), loaded)
 
@@ -1019,8 +1062,11 @@ class MainWindow(QMainWindow):
             return
         path = self.project_path
         if path is None or save_as:
+            default_dir = self._default_dir("project", self.media.path.parent)
+            default_file = Path(self.source_name).with_suffix(".noteflow").name
+            initial = str(path) if path is not None else (str(Path(default_dir) / default_file) if default_dir else default_file)
             chosen, _ = QFileDialog.getSaveFileName(
-                self, "保存项目", str(path or Path(self.source_name).with_suffix(".noteflow")),
+                self, "保存项目", initial,
                 "NoteFlow 项目 (*.noteflow)",
                 options=QFileDialog.Option.DontConfirmOverwrite,
             )
@@ -1039,12 +1085,15 @@ class MainWindow(QMainWindow):
             self.project_path = path.resolve()
             self._dirty = False
             self._update_title()
+            self._remember_dir("project", path)
             self._remember_project(path)
-            self._status("项目已保存，原曲、分轨和音符已一起写入。")
+            self._status(f"项目已保存到 {path.name}，原曲、分轨和音符已一起写入。", level="success")
             if after:
                 after()
 
-        self._start("正在保存项目…", lambda cancel, _: save_project(project, path, self.tools.ffmpeg, cancel), saved)
+        self._start("正在保存项目…",
+                    lambda cancel, progress: save_project(project, path, self.tools.ffmpeg, cancel, progress),
+                    saved)
 
     def _duration_s(self) -> float:
         if self.analysis is not None:
@@ -1344,12 +1393,15 @@ class MainWindow(QMainWindow):
         kind, accepted = QInputDialog.getItem(self, "导出音频", "选择音轨", choices, editable=False)
         if not accepted:
             return
+        default_dir = self._default_dir("export", self.project_path.parent if self.project_path else self.media.path.parent)
+        default_name = Path(self.source_name).stem + f"-{kind}.wav"
         chosen, _ = QFileDialog.getSaveFileName(
-            self, "导出 WAV", Path(self.source_name).stem + f"-{kind}.wav", "WAV (*.wav)",
+            self, "导出 WAV", str(Path(default_dir) / default_name) if default_dir else default_name, "WAV (*.wav)",
             options=QFileDialog.Option.DontConfirmOverwrite,
         )
         if not chosen:
             return
+        self._remember_dir("export", Path(chosen))
         path = Path(chosen)
         if path.suffix.lower() != ".wav":
             path = Path(str(path) + ".wav")
@@ -1389,7 +1441,7 @@ class MainWindow(QMainWindow):
             "5. 按 Space 开始/暂停播放；演奏保留原始节奏，切换原曲与演奏时保留当前播放进度。\n"
             "6. Ctrl+S 保存项目。项目包含原曲、分轨和音符，可离线恢复。\n"
             "7. 音频复核结果中可直接对照试听并应用候选，「查看详情」可定位音符或导出记录。\n\n"
-            "媒体文件最大 1 GB，音轨最长 120 秒。简谱采用固定 4/4 拍和恒定速度。")
+            f"媒体文件最大 1 GB，音轨最长 {MAX_SECONDS // 60} 分钟（{MAX_SECONDS} 秒）。简谱采用固定 4/4 拍和恒定速度。")
 
     def closeEvent(self, event):
         if self._thread is not None:

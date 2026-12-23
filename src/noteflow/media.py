@@ -12,7 +12,7 @@ from .errors import NoteFlowError
 from .process import check_cancelled, run_tool
 
 SAMPLE_RATE = 22050
-MAX_SECONDS = 120
+MAX_SECONDS = 600
 MAX_BYTES = 1_000_000_000
 FORMATS = {"wav": "pcm_", "mp3": "mp3", "mov": "aac"}
 MEDIA_SUFFIXES = (".wav", ".mp3", ".mp4", ".m4a")
@@ -41,7 +41,9 @@ def native_track_index(source: str) -> int | None:
 
 def _check_duration(duration: float, stage: str) -> None:
     if duration > MAX_SECONDS:
-        raise NoteFlowError("INPUT_LIMIT", stage, f"音轨超过 {MAX_SECONDS} 秒，请截取片段后重试。")
+        minutes = MAX_SECONDS // 60
+        limit_text = f"{minutes} 分钟（{MAX_SECONDS} 秒）" if MAX_SECONDS % 60 == 0 else f"{MAX_SECONDS} 秒"
+        raise NoteFlowError("INPUT_LIMIT", stage, f"音轨超过 {limit_text}，请截取片段后重试。")
 
 
 def _known_duration(value) -> float | None:
@@ -120,7 +122,7 @@ def _probe(path: Path, ffprobe: str, cancel: Event | None, *, all_tracks: bool) 
 
 def _decode_pcm(info: MediaInfo, target: Path, ffmpeg: str, cancel: Event | None, *,
                 channels: int, sample_rate: int) -> None:
-    run_tool(ffmpeg, "decode", 90, (
+    run_tool(ffmpeg, "decode", 180, (
         "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file",
         "-f", info.demuxer, "-i", str(info.path), "-map", f"0:{info.stream_index}", "-vn", "-sn", "-dn",
         "-ac", str(channels), "-ar", str(sample_rate), "-c:a", "pcm_s16le",

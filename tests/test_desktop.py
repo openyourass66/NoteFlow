@@ -851,3 +851,35 @@ def test_ux_batch_edit_playhead_uncertain_and_calibration_visibility(app, window
     assert window.recent_list.count() == 1
     window.clear_recent()
     assert window.recent_list.count() == 0
+
+    # Opening a missing project removes it from recent and shows a clear error.
+    missing = tmp_path / "deleted.noteflow"
+    window.settings.setValue("projects/recent", [str(missing)])
+    window._load_recent()
+    window._open_project(missing)
+    assert "找不到项目文件" in window.status.text()
+    assert window.status.property("level") == "error"
+    assert window.recent_list.count() == 0
+
+    # Drag-and-drop rejects directories and unsupported files, accepts supported files.
+    from PySide6.QtCore import QMimeData, QPoint, QUrl
+    from PySide6.QtGui import QDragEnterEvent
+
+    def try_drag(path: Path) -> bool:
+        mime = QMimeData()
+        mime.setUrls([QUrl.fromLocalFile(str(path))])
+        event = QDragEnterEvent(QPoint(10, 10), Qt.DropAction.CopyAction, mime,
+                                Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+        window.dragEnterEvent(event)
+        return event.isAccepted()
+
+    flac = tmp_path / "unsupported.flac"
+    flac.write_bytes(b"fLaC")
+    wav_file = tmp_path / "ok.wav"
+    wav_file.write_bytes(b"RIFF")
+    proj_file = tmp_path / "ok.noteflow"
+    proj_file.write_bytes(b"PK")
+    assert not try_drag(tmp_path)
+    assert not try_drag(flac)
+    assert try_drag(wav_file)
+    assert try_drag(proj_file)

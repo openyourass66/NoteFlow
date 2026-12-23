@@ -72,7 +72,8 @@ def test_failed_save_preserves_existing_project(tmp_path, monkeypatch):
         raise OSError("disk unavailable")
 
     monkeypatch.setattr(project, "decode_original", fail)
-    with pytest.raises(OSError):
+    with pytest.raises(NoteFlowError) as error:
         project.save_project(snapshot, path, "ffmpeg")
+    assert error.value.code == "SAVE_FAILED"
     assert path.read_bytes() == b"previous saved project"
     assert list(tmp_path.iterdir()) == [path]

@@ -5,6 +5,7 @@ import math
 import os
 import shutil
 import wave
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
@@ -37,11 +38,17 @@ class Project:
     selected_track: str | None = None
 
 
-def save_project(project: Project, path: Path, ffmpeg: str, cancel: Event | None = None) -> None:
-    with NamedTemporaryFile(dir=path.parent, prefix=".noteflow-", delete=False) as stream:
-        temporary = Path(stream.name)
+def save_project(project: Project, path: Path, ffmpeg: str, cancel: Event | None = None,
+                 progress: Callable[[str], None] | None = None) -> None:
     try:
-        with TemporaryDirectory(prefix="save-") as folder:
+        with NamedTemporaryFile(dir=path.parent, prefix=".noteflow-", delete=False) as stream:
+            temporary = Path(stream.name)
+    except OSError as exc:
+        raise NoteFlowError("SAVE_FAILED", "project", "无法在目标位置创建项目文件，请检查目录写入权限或磁盘空间。") from exc
+    try:
+        with TemporaryDirectory(prefix="save-", dir=path.parent) as folder:
+            if progress:
+                progress("正在编码原曲音频…")
             original = decode_original(project.media, Path(folder) / "original.wav", ffmpeg, cancel)
             stems = project.stems.tracks() if project.stems else {}
             data = {
@@ -59,11 +66,19 @@ def save_project(project: Project, path: Path, ffmpeg: str, cancel: Event | None
             }
             with ZipFile(temporary, "w") as archive:
                 archive.writestr("project.json", json.dumps(data, ensure_ascii=False), compress_type=ZIP_DEFLATED)
+                if progress:
+                    progress("正在打包原曲音频…")
                 archive.write(original, "audio/original.wav", compress_type=ZIP_STORED)
-                for name, source in stems.items():
+                for idx, (name, source) in enumerate(stems.items(), 1):
                     check_cancelled(cancel)
+                    if progress:
+                        progress(f"正在打包分轨（{idx}/{len(stems)}：{STEM_LABELS[name]}）…")
                     archive.write(source, f"audio/{name}.wav", compress_type=ZIP_STORED)
+                    if temporary.stat().st_size > MAX_BYTES:
+                        raise NoteFlowError("INPUT_LIMIT", "project", "项目音频超过 1 GB，无法保存。")
                 for index, media in enumerate(project.native_tracks, 2):
+                    if progress:
+                        progress(f"正在打包原生音轨 {index}…")
                     target = Path(folder) / f"native-{index}.wav"
                     decode_original(media, target, ffmpeg, cancel)
                     archive.write(target, f"audio/{target.name}", compress_type=ZIP_STORED)
@@ -71,7 +86,11 @@ def save_project(project: Project, path: Path, ffmpeg: str, cancel: Event | None
                     if temporary.stat().st_size > MAX_BYTES:
                         raise NoteFlowError("INPUT_LIMIT", "project", "项目音频超过 1 GB，无法保存。")
             check_cancelled(cancel)
+            if progress:
+                progress("正在写入项目文件…")
             os.replace(temporary, path)
+    except OSError as exc:
+        raise NoteFlowError("SAVE_FAILED", "project", "保存项目失败，请检查目标目录写入权限、磁盘空间或文件是否被占用。") from exc
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -134,7 +153,7 @@ def load_project(path: Path, directory: Path, cancel: Event | None = None) -> Pr
                     shutil.copyfileobj(source, output)
                 with wave.open(str(target), "rb") as wav:
                     duration = wav.getnframes() / wav.getframerate()
-                    if (not 0 < duration <= MAX_SECONDS or wav.getnchannels() != 2
+                    if (not 0 < duration <= MAX_SECONDS + 0.05 or wav.getnchannels() != 2
                             or wav.getsampwidth() != 2 or wav.getframerate() not in (44100, 48000)
                             or len(wav.readframes(wav.getnframes())) != wav.getnframes() * 4):
                         raise ValueError("Invalid project audio")
