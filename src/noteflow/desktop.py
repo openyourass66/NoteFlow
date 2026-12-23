@@ -192,6 +192,7 @@ class MainWindow(QMainWindow):
         self.open_project_button.setEnabled(not self._closing)
         self.save_button.setEnabled(media_ready)
         self.save_as_action.setEnabled(media_ready)
+        self.close_project_action.setEnabled(media_ready)
         self.analysis_input.setEnabled(media_ready)
         self.pitch_range.setEnabled(media_ready)
         self.recent_menu.menuAction().setEnabled(not self._closing)
@@ -959,6 +960,17 @@ class MainWindow(QMainWindow):
         self.score_view.set_media_available(False)
         self.score_view.set_score(None)
         self._refresh_editor()
+
+    def close_project(self):
+        if self.media is None or self._thread is not None:
+            return
+        if not self._confirm_discard(self.close_project):
+            return
+        self._clear_session()
+        self.source_name = ""
+        self._update_title()
+        self._status("")
+        self._sync_controls()
 
     def clear_recent(self):
         self.settings.setValue("projects/recent", [])

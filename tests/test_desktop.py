@@ -883,3 +883,7 @@ def test_ux_batch_edit_playhead_uncertain_and_calibration_visibility(app, window
     assert not try_drag(flac)
     assert try_drag(wav_file)
     assert try_drag(proj_file)
+
+    # Close project returns cleanly to the start page.
+    window.close_project()
+    assert window.start_page.isVisible() and window.media is None
