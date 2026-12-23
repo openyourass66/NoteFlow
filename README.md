@@ -40,8 +40,11 @@ $nfPython = '.\.venv\Scripts\python.exe'
 | 导入媒体 / 打开项目 | `Ctrl+O` / `Ctrl+Shift+O` |
 | 保存项目 / 另存为 | `Ctrl+S` / `Ctrl+Shift+S` |
 | 生成简谱 / 取消任务 | `Ctrl+G` / `Esc` |
+| 开始 / 暂停播放 | `Space` |
 | 切换简谱与音符编辑 | `Ctrl+Tab` |
 | 撤销 / 重做 | `Ctrl+Z` / `Ctrl+Y` |
+| 删除选中音符（音符编辑页） | `Delete` |
+| 缩放简谱字号 | `Ctrl+滚轮` |
 
 「⋯ → 使用说明」可查看操作提示。Basic Pitch 按窗口检查取消；分离和神经音高复核通过独立进程运行，取消时终止该任务。未安装神经音高环境时，部分单声部使用 pYIN 复核，它需等待当前调用结束。
 

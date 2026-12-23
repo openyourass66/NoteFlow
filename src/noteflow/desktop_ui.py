@@ -6,8 +6,8 @@ from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QAction, QBrush, QColor, QKeySequence, QLinearGradient, QPainter, QPen, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView, QDoubleSpinBox, QFrame, QHBoxLayout, QHeaderView,
-    QLabel, QListWidget, QMenu, QProgressBar, QPushButton, QScrollArea, QSlider, QStackedWidget,
-    QTabBar, QTableWidget, QVBoxLayout, QWidget,
+    QLabel, QLineEdit, QListWidget, QMenu, QPlainTextEdit, QProgressBar, QPushButton,
+    QScrollArea, QSlider, QSpinBox, QStackedWidget, QTabBar, QTableWidget, QVBoxLayout, QWidget,
 )
 
 from .desktop_theme import COLORS, ICON_SIZE, ComboBox, apply_theme, icon
@@ -15,6 +15,7 @@ from .export import AUTO_INSTRUMENT, PROGRAMS
 from .media import MEDIA_SUFFIXES
 from .score import BPM_MAX, BPM_MIN, KEYS
 from .score_view import ScoreView
+
 
 def _button(layout, text, action=None, *, style="", height=32, glyph=None):
     button = QPushButton(text)
@@ -37,11 +38,17 @@ def _icon_button(layout, glyph, label, action=None):
     return button
 
 
-def set_transport_paused(button, paused):
+def set_transport_paused(button, paused, *, stopped=False):
+    if stopped:
+        label = "开始播放"
+        button.setIcon(icon("play"))
+        button.setAccessibleName(label)
+        button.setToolTip("开始播放 · Space")
+        return
     label = "继续播放" if paused else "暂停播放"
     button.setIcon(icon("play" if paused else "pause"))
     button.setAccessibleName(label)
-    button.setToolTip(label)
+    button.setToolTip(f"{label} · Space")
 
 
 def _field(layout, text, widget):
@@ -73,41 +80,26 @@ def _menu_action(w, menu, title, action, shortcut):
     return item
 
 
-def _workflow_toolbar(w):
-    bar = QFrame()
-    bar.setObjectName("toolbar")
-    toolbar = QHBoxLayout(bar)
-    toolbar.setContentsMargins(12, 6, 12, 6)
-    toolbar.setSpacing(6)
-    w.workflow_actions = QWidget()
-    actions = QHBoxLayout(w.workflow_actions)
-    actions.setContentsMargins(0, 0, 0, 0)
-    actions.setSpacing(4)
-    w.open_button = _icon_button(actions, "import", "导入媒体 · Ctrl+O", w.choose_source)
-    w.open_project_button = _icon_button(actions, "folder", "打开项目 · Ctrl+Shift+O", w.choose_project)
-    w.save_button = _icon_button(actions, "save", "保存项目 · Ctrl+S", w.save_project)
-    actions.addStretch()
-    w.separate_button = _button(actions, "识别分轨", w.separate_tracks)
-    w.analysis_input = ComboBox()
-    w.analysis_input.setMinimumContentsLength(8)
-    w.analysis_input.setAccessibleName("分析音轨")
-    w.analysis_input.currentIndexChanged.connect(w._track_changed)
-    actions.addWidget(w.analysis_input)
-    w.preview_track_button = _button(actions, "试听选轨", w.play_selected_track)
-    w.pitch_range = ComboBox()
-    w.pitch_range.addItem("默认音域", (36, 96))
-    w.pitch_range.addItem("较高声部", (60, 96))
-    w.pitch_range.addItem("较低声部", (36, 72))
-    w.pitch_range.setAccessibleName("主旋律音域")
-    w.pitch_range.setToolTip("识别到错误声部时，可限定较高或较低音域后重新生成。")
-    actions.addWidget(w.pitch_range)
-    w.generate_button = _button(actions, "生成简谱", w.generate, style="primary")
-    toolbar.addWidget(w.workflow_actions, 1)
-    w.toolbar_spacer = QWidget()
-    toolbar.addWidget(w.toolbar_spacer, 1)
-    w.cancel_button = _button(toolbar, "取消任务", w.cancel_job, style="quiet")
-    more = _icon_button(toolbar, "more", "更多操作")
-    menu = QMenu(more)
+class RecentListWidget(QListWidget):
+    """Single-click recent projects list that also works with keyboard activation."""
+
+    def __init__(self):
+        super().__init__()
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def mouseReleaseEvent(self, event):
+        super().mouseReleaseEvent(event)
+        if event.button() == Qt.MouseButton.LeftButton:
+            item = self.itemAt(event.position().toPoint())
+            if item is not None:
+                self.itemActivated.emit(item)
+
+    def mouseDoubleClickEvent(self, event):
+        event.accept()
+
+
+def _more_menu(w):
+    menu = QMenu(w)
     w.recent_menu = menu.addMenu("最近项目")
     w.recent_menu.setToolTipsVisible(True)
     w.save_as_action = _menu_action(w, menu, "项目另存为…", lambda: w.save_project(save_as=True), "Ctrl+Shift+S")
@@ -118,7 +110,49 @@ def _workflow_toolbar(w):
     w.review_import_action = menu.addAction("导入复核记录…", w.choose_review_report)
     menu.addAction("使用说明", w.show_help)
     _menu_action(w, menu, "退出", w.close, "Ctrl+Q")
-    more.setMenu(menu)
+    return menu
+
+
+def _workflow_toolbar(w):
+    bar = QFrame()
+    bar.setObjectName("toolbar")
+    toolbar = QHBoxLayout(bar)
+    toolbar.setContentsMargins(12, 6, 12, 6)
+    toolbar.setSpacing(6)
+    w.workflow_actions = QWidget()
+    actions = QHBoxLayout(w.workflow_actions)
+    actions.setContentsMargins(0, 0, 0, 0)
+    actions.setSpacing(5)
+    w.open_button = _icon_button(actions, "import", "导入媒体 · Ctrl+O", w.choose_source)
+    w.open_project_button = _icon_button(actions, "folder", "打开项目 · Ctrl+Shift+O", w.choose_project)
+    w.save_button = _icon_button(actions, "save", "保存项目 · Ctrl+S", w.save_project)
+    actions.addStretch()
+    w.separate_button = _button(actions, "识别分轨", w.separate_tracks)
+    w.separate_button.setToolTip("使用 Demucs 将单轨音频拆分为人声、贝斯、鼓和其他乐器")
+    w.analysis_input = ComboBox()
+    w.analysis_input.setMinimumContentsLength(8)
+    w.analysis_input.setAccessibleName("分析音轨")
+    w.analysis_input.setToolTip("步骤 1：选择要识别主旋律的音轨")
+    w.analysis_input.currentIndexChanged.connect(w._track_changed)
+    actions.addWidget(w.analysis_input)
+    w.preview_track_button = _button(actions, "试听选轨", w.play_selected_track)
+    w.preview_track_button.setToolTip("先听一下所选音轨是否包含清晰主旋律")
+    w.pitch_range = ComboBox()
+    w.pitch_range.addItem("默认音域", (36, 96))
+    w.pitch_range.addItem("较高声部", (60, 96))
+    w.pitch_range.addItem("较低声部", (36, 72))
+    w.pitch_range.setAccessibleName("主旋律音域")
+    w.pitch_range.setToolTip("识别到错误声部时，可限定较高或较低音域后重新生成。")
+    actions.addWidget(w.pitch_range)
+    w.generate_button = _button(actions, "生成简谱", w.generate, style="primary")
+    w.generate_button.setToolTip("步骤 2：根据所选音轨识别主旋律 · Ctrl+G")
+    toolbar.addWidget(w.workflow_actions, 1)
+    w.toolbar_spacer = QWidget()
+    toolbar.addWidget(w.toolbar_spacer, 1)
+    w.cancel_button = _button(toolbar, "取消任务", w.cancel_job, style="quiet")
+    more = _icon_button(toolbar, "more", "更多操作")
+    more.setMenu(w.more_menu)
+    w.top_bar = bar
     return bar
 
 
@@ -158,11 +192,17 @@ def _start_page(w):
     page = QWidget()
     page.setObjectName("startPage")
     layout = QVBoxLayout(page)
-    layout.setContentsMargins(24, 20, 24, 20)
+    layout.setContentsMargins(20, 12, 20, 20)
+    corner = QHBoxLayout()
+    corner.addStretch()
+    w.start_settings = _button(corner, "工具设置…", w.configure_tools, style="quiet", height=30)
+    w.start_more = _icon_button(corner, "more", "更多操作")
+    w.start_more.setMenu(w.more_menu)
+    layout.addLayout(corner)
     layout.addStretch(4)
     card = QFrame()
     card.setObjectName("startCard")
-    card.setFixedWidth(518)
+    card.setFixedWidth(536)
     content = QVBoxLayout(card)
     content.setContentsMargins(24, 24, 24, 24)
     content.setSpacing(8)
@@ -171,7 +211,7 @@ def _start_page(w):
     title = QLabel("从音频生成简谱")
     title.setObjectName("startTitle")
     content.addWidget(title)
-    hint = QLabel("将音频或视频拖入窗口")
+    hint = QLabel("将音频或视频拖入窗口，或从本地选择文件")
     hint.setObjectName("hint")
     content.addWidget(hint)
     content.addSpacing(7)
@@ -187,12 +227,17 @@ def _start_page(w):
 
     w.start_recent = QWidget()
     recent = QVBoxLayout(w.start_recent)
-    recent.setContentsMargins(0, 8, 0, 0)
-    recent.setSpacing(7)
+    recent.setContentsMargins(0, 10, 0, 0)
+    recent.setSpacing(6)
+    recent_header = QHBoxLayout()
     heading = QLabel("最近项目")
     heading.setObjectName("recentTitle")
-    recent.addWidget(heading)
-    w.recent_list = QListWidget()
+    recent_header.addWidget(heading)
+    recent_header.addStretch()
+    w.clear_recent_button = _button(recent_header, "清空", w.clear_recent, style="quiet", height=24)
+    w.clear_recent_button.setToolTip("清空最近项目列表（不会删除本地文件）")
+    recent.addLayout(recent_header)
+    w.recent_list = RecentListWidget()
     w.recent_list.setObjectName("recent")
     w.recent_list.setAccessibleName("最近项目")
     w.recent_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -227,6 +272,28 @@ def _score_workspace(w):
     w.undo_button = _icon_button(tools, "undo", "撤销 · Ctrl+Z", w.undo)
     w.redo_button = _icon_button(tools, "redo", "重做 · Ctrl+Y", w.redo)
     tools.addStretch()
+
+    w.zoom_controls = QWidget()
+    zoom_row = QHBoxLayout(w.zoom_controls)
+    zoom_row.setContentsMargins(0, 0, 0, 0)
+    zoom_row.setSpacing(2)
+    w.zoom_out_button = _button(zoom_row, "−", lambda: w.score_view.set_zoom(w.score_view.zoom - 0.1), style="quiet", height=28)
+    w.zoom_out_button.setFixedWidth(28)
+    w.zoom_out_button.setToolTip("缩小简谱字号（Ctrl + 滚轮）")
+    w.zoom_label = QLabel("100%")
+    w.zoom_label.setObjectName("caption")
+    w.zoom_label.setFixedWidth(38)
+    w.zoom_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    zoom_row.addWidget(w.zoom_label)
+    w.zoom_in_button = _button(zoom_row, "+", lambda: w.score_view.set_zoom(w.score_view.zoom + 0.1), style="quiet", height=28)
+    w.zoom_in_button.setFixedWidth(28)
+    w.zoom_in_button.setToolTip("放大简谱字号（Ctrl + 滚轮）")
+    tools.addWidget(w.zoom_controls)
+    tools.addWidget(_divider(Qt.Orientation.Vertical))
+
+    w.review_button = _button(tools, "音频复核…", w.review_audio, style="quiet")
+    w.review_button.setAccessibleName("云端音频复核")
+    w.review_button.setToolTip("实验功能：对照原曲和演奏进行有上限的云端复核，开始前设置范围与接口")
     w.calibration_toggle = _button(tools, "节奏与调号", style="quiet")
     w.calibration_toggle.setAccessibleName("节奏与调号")
     w.calibration_toggle.setCheckable(True)
@@ -239,9 +306,9 @@ def _score_workspace(w):
     workspace.addWidget(toolbar)
     workspace.addWidget(_divider(Qt.Orientation.Horizontal))
 
-    calibration = QWidget()
-    calibration.setObjectName("calibration")
-    controls = QHBoxLayout(calibration)
+    w.calibration_bar = QWidget()
+    w.calibration_bar.setObjectName("calibration")
+    controls = QHBoxLayout(w.calibration_bar)
     controls.setContentsMargins(16, 8, 16, 8)
     controls.setSpacing(8)
     w.bpm = QDoubleSpinBox()
@@ -258,13 +325,14 @@ def _score_workspace(w):
     _field(controls, "主音", w.key)
     w.apply_button = _button(controls, "应用校准", w.apply_calibration, height=32)
     controls.addStretch()
-    calibration.hide()
+    w.calibration_bar.hide()
     w.bpm.valueChanged.connect(w._update_offset_limit)
     w._update_offset_limit()
-    w.calibration_toggle.toggled.connect(calibration.setVisible)
-    workspace.addWidget(calibration)
+    w.calibration_toggle.toggled.connect(w._sync_calibration_visibility)
+    workspace.addWidget(w.calibration_bar)
 
     w.score_view = ScoreView()
+    w.score_view.zoom_changed.connect(lambda z: w.zoom_label.setText(f"{round(z * 100)}%"))
     w.score_scroll = QScrollArea()
     w.score_scroll.setObjectName("scoreScroll")
     w.score_scroll.setAccessibleName("简谱视图")
@@ -274,7 +342,11 @@ def _score_workspace(w):
     pages = QStackedWidget()
     pages.addWidget(w.score_scroll)
     pages.addWidget(_note_editor(w))
-    w.tabs.currentChanged.connect(pages.setCurrentIndex)
+    def tab_changed(index):
+        pages.setCurrentIndex(index)
+        w.zoom_controls.setVisible(index == 0)
+        w._sync_calibration_visibility()
+    w.tabs.currentChanged.connect(tab_changed)
     workspace.addWidget(pages, 1)
     workspace.addWidget(_player(w))
     return surface
@@ -283,32 +355,55 @@ def _score_workspace(w):
 def _note_editor(w):
     editor = QWidget()
     edit_layout = QVBoxLayout(editor)
-    edit_layout.setContentsMargins(12, 12, 12, 12)
+    edit_layout.setContentsMargins(12, 10, 12, 10)
     edit_layout.setSpacing(8)
     edit_actions = QHBoxLayout()
+    edit_actions.setSpacing(6)
     w.add_note_button = _button(edit_actions, "添加", w.add_note)
     w.delete_note_button = _button(edit_actions, "删除", w.delete_note)
+    w.delete_note_button.setToolTip("删除选中音符（支持多选）· Delete")
     w.lower_button = _button(edit_actions, "− 半音", lambda: w.transpose_note(-1))
     w.higher_button = _button(edit_actions, "+ 半音", lambda: w.transpose_note(1))
     w.down_octave_button = _button(edit_actions, "− 八度", lambda: w.transpose_note(-12))
     w.up_octave_button = _button(edit_actions, "+ 八度", lambda: w.transpose_note(12))
+    edit_actions.addWidget(_divider(Qt.Orientation.Vertical))
+    w.play_from_note_button = _button(edit_actions, "从选中起播", w.play_from_selected_note, glyph="play")
+    w.play_from_note_button.setToolTip("从当前选中音符的起始时间开始试听")
+    w.next_uncertain_button = _button(edit_actions, "下一个待复核", w.jump_next_uncertain, style="warning")
+    w.next_uncertain_button.setToolTip("快速跳转到下一个音高证据偏弱的音符")
+    w.next_uncertain_button.hide()
     edit_actions.addStretch()
+    w.selection_hint = QLabel("支持 Shift / Ctrl 多选批量移调或删除")
+    w.selection_hint.setObjectName("caption")
+    edit_actions.addWidget(w.selection_hint)
     edit_layout.addLayout(edit_actions)
+
     w.note_table = QTableWidget(0, 5)
-    w.note_table.setHorizontalHeaderLabels(("开始 / 秒", "结束 / 秒", "音高 / MIDI", "音名", "力度"))
-    w.note_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+    w.note_table.setHorizontalHeaderLabels(("开始 / 秒", "结束 / 秒", "音高 / MIDI", "音名 / 状态", "力度"))
+    header = w.note_table.horizontalHeader()
+    header.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
+    header.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
+    header.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
+    header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+    header.setSectionResizeMode(4, QHeaderView.ResizeMode.Interactive)
+    w.note_table.setColumnWidth(0, 120)
+    w.note_table.setColumnWidth(1, 120)
+    w.note_table.setColumnWidth(2, 110)
+    w.note_table.setColumnWidth(4, 90)
     w.note_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-    w.note_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+    w.note_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
     w.note_table.setAlternatingRowColors(True)
     w.note_table.setShowGrid(False)
-    w.note_table.verticalHeader().setDefaultSectionSize(36)
+    w.note_table.verticalHeader().setDefaultSectionSize(34)
     w.note_table.verticalHeader().setVisible(False)
     w.note_table.setMinimumHeight(120)
-    w.note_table.setToolTip("双击单元格修改音符，选中行后可调整半音或八度。")
+    w.note_table.setToolTip("双击单元格修改音符；可多选行批量移调或按 Delete 删除。")
     w.note_table.setAccessibleName("旋律音符编辑")
     w.note_table.cellChanged.connect(w.edit_note)
     w.note_table.itemSelectionChanged.connect(w._note_selected)
     edit_layout.addWidget(w.note_table)
+    delete_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Delete), w.note_table, w.delete_note)
+    delete_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
     return editor
 
 
@@ -322,7 +417,7 @@ def _player(w):
     transport = QHBoxLayout()
     transport.setContentsMargins(12, 7, 12, 7)
     transport.setSpacing(7)
-    w.pause_button = _icon_button(transport, "pause", "暂停播放", w.toggle_pause)
+    w.pause_button = _icon_button(transport, "play", "开始播放 · Space", w.toggle_pause)
     w.stop_button = _icon_button(transport, "stop", "停止播放", w.stop_playback)
 
     track_group = QFrame()
@@ -340,9 +435,11 @@ def _player(w):
         button.setToolTip(button.accessibleName())
     w.play_button.setToolTip("用当前音色演奏主旋律，保留原始节奏和停顿")
     transport.addWidget(track_group)
-    w.review_button = _button(transport, "音频复核…", w.review_audio, style="quiet")
-    w.review_button.setAccessibleName("云端音频复核")
-    w.review_button.setToolTip("实验功能：对照原曲和演奏进行有上限的云端复核，开始前设置范围与接口")
+
+    w.playing_badge = QLabel()
+    w.playing_badge.setObjectName("playingBadge")
+    w.playing_badge.hide()
+    transport.addWidget(w.playing_badge)
 
     w.timeline = QSlider(Qt.Orientation.Horizontal)
     w.timeline.setMinimumHeight(24)
@@ -371,7 +468,7 @@ def _player(w):
     w.volume = QSlider(Qt.Orientation.Horizontal)
     w.volume.setRange(0, 100)
     w.volume.setValue(65)
-    w.volume.setFixedWidth(60)
+    w.volume.setFixedWidth(64)
     w.volume.setAccessibleName("播放音量")
     w.volume.setToolTip("播放音量")
     w.volume.valueChanged.connect(lambda value: w._audio.setVolume(value / 100))
@@ -391,8 +488,10 @@ def build_interface(w):
     layout = QVBoxLayout(central)
     layout.setContentsMargins(0, 0, 0, 0)
     layout.setSpacing(0)
+    w.more_menu = _more_menu(w)
     layout.addWidget(_workflow_toolbar(w))
-    layout.addWidget(_divider(Qt.Orientation.Horizontal))
+    w.top_divider = _divider(Qt.Orientation.Horizontal)
+    layout.addWidget(w.top_divider)
     w.pages = QStackedWidget()
     w.start_page = _start_page(w)
     w.editor_page = _score_workspace(w)
@@ -401,12 +500,14 @@ def build_interface(w):
     layout.addWidget(w.pages, 1)
 
     feedback = QHBoxLayout()
-    feedback.setContentsMargins(12, 3, 12, 4)
+    feedback.setContentsMargins(12, 4, 12, 5)
+    feedback.setSpacing(8)
     w.status = QLabel()
     w.status.setTextFormat(Qt.TextFormat.PlainText)
     w.status.setWordWrap(True)
-    w.status.setObjectName("caption")
-    w.status.setMinimumHeight(18)
+    w.status.setObjectName("status")
+    w.status.setProperty("level", "info")
+    w.status.setMinimumHeight(20)
     w.progress = QProgressBar()
     w.progress.setRange(0, 0)
     w.progress.setTextVisible(False)
@@ -426,10 +527,22 @@ def build_interface(w):
         QShortcut(QKeySequence(shortcut), w, button.click)
         if not button.toolTip():
             button.setToolTip(shortcut)
+
     def switch_editor_tab():
         if w.editor_page.isVisible():
             w.tabs.setCurrentIndex(1 - w.tabs.currentIndex())
 
     for shortcut in ("Ctrl+Tab", "Ctrl+Shift+Tab"):
         QShortcut(QKeySequence(shortcut), w, switch_editor_tab)
+
+    def space_playback():
+        if not w.editor_page.isVisible():
+            return
+        focused = w.focusWidget()
+        if isinstance(focused, (QLineEdit, QPlainTextEdit, QSpinBox, QDoubleSpinBox)):
+            return
+        if w.pause_button.isEnabled():
+            w.toggle_pause()
+
+    QShortcut(QKeySequence(Qt.Key.Key_Space), w, space_playback)
     w.start_import.setFocus()

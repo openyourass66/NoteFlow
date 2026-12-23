@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
-    QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout,
+    QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout, QGroupBox,
     QHBoxLayout, QLabel, QLineEdit, QPlainTextEdit, QPushButton, QSpinBox, QVBoxLayout,
 )
 
@@ -30,14 +30,18 @@ class ReviewDialog(QDialog):
         self.duration = duration
         is_review = duration is not None
         self.setWindowTitle("音频复核 · 实验功能" if is_review else "云端模型设置")
-        self.setMinimumWidth(610)
+        self.setMinimumWidth(620)
         layout = QVBoxLayout(self)
+        layout.setSpacing(10)
         intro = QLabel("对照原曲和钢琴演奏，复核音高、节奏与连贯性。"
                        if is_review else "填写支持 WAV 音频输入的 Chat Completions 接口。")
+        intro.setObjectName("hint")
         intro.setWordWrap(True)
         layout.addWidget(intro)
-        form = QFormLayout()
-        layout.addLayout(form)
+
+        api_box = QGroupBox("云端接口配置")
+        form = QFormLayout(api_box)
+        form.setSpacing(8)
         config, message = load_connection(settings)
         self.url = QLineEdit(config.base_url)
         self.url.setPlaceholderText("https://api.example.com/v1")
@@ -58,53 +62,81 @@ class ReviewDialog(QDialog):
         self.key.textEdited.connect(self._key_edited)
         for label, control in (("Base URL", self.url), ("音频模型", self.model),
                                ("接口格式", self.protocol), ("API Key", self.key)):
-            control.setMinimumHeight(36)
+            control.setMinimumHeight(34)
             control.setAccessibleName(label)
             form.addRow(label, control)
         hint = QLabel("配置保存在本机，API Key 由当前 Windows 用户加密。清空 Key 后保存可移除凭据。")
+        hint.setObjectName("caption")
         hint.setWordWrap(True)
         form.addRow(hint)
+        layout.addWidget(api_box)
 
         if is_review:
-            self._add_review_options(form, duration)
+            task_box = QGroupBox("复核任务设置")
+            task_form = QFormLayout(task_box)
+            task_form.setSpacing(8)
+            self._add_review_options(task_form, duration)
             notice = QLabel("开始后，所选范围的原曲与演奏片段将发送到填写的服务地址，按服务商规则计费。\n"
                             "每 20 秒分段，对照请求也计入次数。能力检查上传内置旋律，最多请求 6 次。")
+            notice.setObjectName("caption")
             notice.setWordWrap(True)
-            layout.addWidget(notice)
+            task_form.addRow(notice)
+            layout.addWidget(task_box)
+
         self.error = QLabel(message)
+        self.error.setObjectName("errorLabel")
         self.error.setTextFormat(Qt.TextFormat.PlainText)
         self.error.setWordWrap(True)
         self.error.setAccessibleName("配置提示")
+        self.error.setVisible(bool(message))
         layout.addWidget(self.error)
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
-        cancel = buttons.button(QDialogButtonBox.StandardButton.Cancel)
-        cancel.setText("取消")
-        cancel.setMinimumHeight(36)
-        buttons.rejected.connect(self.reject)
-        save = buttons.addButton("仅保存配置" if is_review else "保存", QDialogButtonBox.ButtonRole.ActionRole)
+
+        actions = QHBoxLayout()
+        actions.setSpacing(8)
+        save = QPushButton("仅保存配置" if is_review else "保存")
+        save.setMinimumHeight(36)
         save.clicked.connect(self.save)
-        if not is_review:
-            save.setObjectName("primary")
         if is_review:
-            self.start_button = buttons.addButton("上传并开始复核", QDialogButtonBox.ButtonRole.AcceptRole)
-            self.start_button.setObjectName("primary")
-            self.start_button.setMinimumHeight(36)
-            calibration = buttons.addButton("检查复核能力（6 次）", QDialogButtonBox.ButtonRole.ActionRole)
+            calibration = QPushButton("检查复核能力（6 次）")
+            calibration.setObjectName("quiet")
             calibration.setMinimumHeight(36)
             calibration.setToolTip("上传内置的已知旋律及错音、错八度和断奏样本，最多请求 6 次")
             calibration.clicked.connect(lambda: self.submit(calibration=True))
+            actions.addWidget(calibration)
+            save.setObjectName("quiet")
+            actions.addWidget(save)
+            actions.addStretch()
+            cancel = QPushButton("取消")
+            cancel.setMinimumHeight(36)
+            cancel.clicked.connect(self.reject)
+            actions.addWidget(cancel)
+            self.start_button = QPushButton("上传并开始复核")
+            self.start_button.setObjectName("primary")
+            self.start_button.setMinimumHeight(36)
             # Uploads require activating their named button rather than pressing Enter in a field.
             self.start_button.setAutoDefault(False)
-            buttons.accepted.connect(self.submit)
-        save.setDefault(True)
-        save.setMinimumHeight(36)
-        layout.addWidget(buttons)
+            self.start_button.clicked.connect(lambda: self.submit(calibration=False))
+            actions.addWidget(self.start_button)
+        else:
+            actions.addStretch()
+            cancel = QPushButton("取消")
+            cancel.setMinimumHeight(36)
+            cancel.clicked.connect(self.reject)
+            actions.addWidget(cancel)
+            save.setObjectName("primary")
+            save.setDefault(True)
+            actions.addWidget(save)
+        layout.addLayout(actions)
+
+    def _set_error(self, text: str):
+        self.error.setText(text)
+        self.error.setVisible(bool(text))
 
     def _endpoint_changed(self, text):
         if self._restored_key_url and text.strip().rstrip("/") != self._restored_key_url:
             self.key.clear()
             self._restored_key_url = ""
-            self.error.setText("服务地址已修改，请填写新地址对应的 API Key。")
+            self._set_error("服务地址已修改，请填写新地址对应的 API Key。")
 
     def _key_edited(self):
         self._restored_key_url = ""
@@ -116,26 +148,35 @@ class ReviewDialog(QDialog):
             control.setDecimals(3)
             control.setRange(0, duration)
             control.setSuffix(" 秒")
-            control.setMinimumHeight(36)
+            control.setMinimumHeight(34)
             control.setAccessibleName(label)
         self.end.setValue(min(duration, 20))
         interval.addWidget(self.start)
         interval.addWidget(QLabel("至"))
         interval.addWidget(self.end)
         full = QPushButton("整段")
-        full.setMinimumHeight(36)
+        full.setMinimumHeight(34)
         full.clicked.connect(lambda: (self.start.setValue(0), self.end.setValue(duration)))
         interval.addWidget(full)
         form.addRow("复核范围", interval)
+        limits_row = QHBoxLayout()
+        limits_row.setSpacing(12)
         self.rounds, self.calls = QSpinBox(), QSpinBox()
         self.rounds.setRange(1, 3)
         self.rounds.setValue(3)
+        self.rounds.setSuffix(" 轮")
+        self.rounds.setMinimumHeight(34)
+        self.rounds.setAccessibleName("最多轮数")
         self.calls.setRange(1, 60)
         self.calls.setValue(24)
-        for label, control in (("最多轮数", self.rounds), ("最多请求次数", self.calls)):
-            control.setMinimumHeight(36)
-            control.setAccessibleName(label)
-            form.addRow(label, control)
+        self.calls.setSuffix(" 次")
+        self.calls.setMinimumHeight(34)
+        self.calls.setAccessibleName("最多请求次数")
+        limits_row.addWidget(QLabel("最多轮数"))
+        limits_row.addWidget(self.rounds, 1)
+        limits_row.addWidget(QLabel("最多请求"))
+        limits_row.addWidget(self.calls, 1)
+        form.addRow("调用上限", limits_row)
 
     def _connection(self):
         return CloudConfig(self.url.text().strip().rstrip("/"), self.model.currentText().strip(),
@@ -147,7 +188,7 @@ class ReviewDialog(QDialog):
             config.validate(require_key=False)
             save_connection(self.settings, config)
         except ValueError as error:
-            self.error.setText(str(error))
+            self._set_error(str(error))
             return
         self.accept()
 
@@ -161,7 +202,7 @@ class ReviewDialog(QDialog):
             self.request = ReviewRequest(config, ReviewLimits(self.rounds.value(), self.calls.value()),
                                          self.start.value(), min(self.end.value(), self.duration), calibration)
         except ValueError as error:
-            self.error.setText(str(error))
+            self._set_error(str(error))
             return
         self.accept()
 

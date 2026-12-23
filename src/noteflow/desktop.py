@@ -14,6 +14,7 @@ from time import perf_counter
 from uuid import uuid4
 
 from PySide6.QtCore import QObject, QSettings, QSize, QStandardPaths, QThread, Qt, QTimer, QUrl, Signal, Slot
+from PySide6.QtGui import QBrush, QColor
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
     QApplication, QFileDialog, QInputDialog, QListWidgetItem, QMainWindow, QMessageBox, QTableWidgetItem,
@@ -23,6 +24,7 @@ from .analysis import HEAVY_OVERLAP, AnalysisResult
 from .options import AnalysisOptions
 from .pipeline import run_pipeline
 from .desktop_settings import Tools, edit_tools, load_tools
+from .desktop_theme import COLORS, repolish
 from .desktop_ui import build_interface, set_transport_paused
 from .errors import NoteFlowError
 from .export import AUTO_INSTRUMENT, GUZHENG_PROGRAM, PROGRAM_NAMES, PROGRAMS, export_score
@@ -113,6 +115,7 @@ class MainWindow(QMainWindow):
         self.source_name = ""
         self._dirty = False
         self._edited_notes = None
+        self._uncertain_rows: list[int] = []
         self._undo, self._redo = [], []
         self._analysis_vocals = False
         self._review_result = None
@@ -146,26 +149,44 @@ class MainWindow(QMainWindow):
         limit_ms = math.ceil(ScoreSettings(self.bpm.value()).tempo_us / 1000) - 1
         self.offset.setMaximum(limit_ms / 1000)
 
+    def _sync_calibration_visibility(self):
+        self.calibration_bar.setVisible(self.calibration_toggle.isChecked() and self.tabs.currentIndex() == 0)
+
+    def _can_play_score(self):
+        if not (self.score and self.score.melody):
+            return False
+        return bool(self.tools.soundfont) or PROGRAMS.get(self.instrument.currentText()) == GUZHENG_PROGRAM
+
     def _sync_controls(self):
         busy, ready = self._thread is not None, self.score is not None
         has_media = self.media is not None
         media_ready = not busy and has_media
         export_ready = not busy and (ready or self.stems is not None or bool(self.native_tracks))
         self.pages.setCurrentWidget(self.editor_page if has_media else self.start_page)
+        show_top = has_media or busy
+        self.top_bar.setVisible(show_top)
+        self.top_divider.setVisible(show_top)
         self.workflow_actions.setVisible(has_media)
         self.toolbar_spacer.setVisible(not has_media)
         self.start_import.setEnabled(not self._closing)
         self.start_open_project.setEnabled(not self._closing)
+        self.start_settings.setEnabled(not busy)
         self.recent_list.setEnabled(not self._closing)
         self.open_button.setEnabled(not self._closing)
         self.settings_action.setEnabled(not busy)
         self.cloud_settings_action.setEnabled(not busy)
         has_review = self._review_result is not None
         self.review_button.setEnabled(ready and (bool(self.score.melody) or has_review) and not busy)
+        self.review_button.setText("音频复核 · 有结果" if has_review else "音频复核…")
+        self.review_button.setProperty("hasReview", has_review)
+        repolish(self.review_button)
         self.review_button.setToolTip("继续查看上次复核结果" if has_review else "对照原曲和演奏进行云端复核")
         self.review_report_action.setEnabled(self._review_result is not None and not busy)
         self.review_import_action.setEnabled(ready and not busy)
         selected = self.analysis_input.currentData()
+        self.analysis_input.setProperty("prompt", media_ready and selected is None)
+        repolish(self.analysis_input)
+        self.score_view.set_media_available(has_media, track_selected=selected is not None)
         self.generate_button.setEnabled(media_ready and selected is not None)
         self.preview_track_button.setEnabled(media_ready and selected is not None)
         self.open_project_button.setEnabled(not self._closing)
@@ -175,9 +196,14 @@ class MainWindow(QMainWindow):
         self.pitch_range.setEnabled(media_ready)
         self.recent_menu.menuAction().setEnabled(not self._closing)
         self.note_table.setEnabled(ready and not busy)
-        for control in (self.add_note_button, self.delete_note_button, self.lower_button,
-                        self.higher_button, self.down_octave_button, self.up_octave_button):
-            control.setEnabled(ready and not busy)
+        has_selection = bool(self._selected_rows())
+        self.add_note_button.setEnabled(ready and not busy)
+        for control in (self.delete_note_button, self.lower_button, self.higher_button,
+                        self.down_octave_button, self.up_octave_button, self.play_from_note_button):
+            control.setEnabled(ready and not busy and has_selection)
+        has_uncertain = bool(self._uncertain_rows)
+        self.next_uncertain_button.setVisible(ready and has_uncertain)
+        self.next_uncertain_button.setEnabled(ready and not busy and has_uncertain)
         self.undo_button.setEnabled(bool(self._undo) and not busy)
         self.redo_button.setEnabled(bool(self._redo) and not busy)
         self.export_button.setEnabled(export_ready)
@@ -189,19 +215,30 @@ class MainWindow(QMainWindow):
         self.cancel_button.setEnabled(busy and not self._cancel.is_set())
         self.cancel_button.setVisible(busy)
         for control in (self.bpm, self.offset, self.key, self.calibration_toggle, self.apply_button,
-                        self.instrument, self.play_button, self.txt_action, self.midi_action):
+                        self.instrument, self.play_button, self.txt_action, self.midi_action,
+                        self.zoom_in_button, self.zoom_out_button):
             control.setEnabled(ready and not busy)
         self.stop_button.setEnabled(self._player is not None)
-        self.pause_button.setEnabled(self._player is not None)
+        self.pause_button.setEnabled(self._player is not None or media_ready)
+        if self._player is None:
+            set_transport_paused(self.pause_button, False, stopped=True)
         self.timeline.setEnabled(self._player is not None)
         for button in self.track_buttons:
             button.setChecked(button.text() == self._playing)
+        custom_playing = self._player is not None and self._playing not in (self.original_button.text(), "演奏", None)
+        self.playing_badge.setVisible(custom_playing)
+        if custom_playing:
+            self.playing_badge.setText(f"试听：{self._playing}")
         if ready and not self.score.melody:
             self.play_button.setEnabled(False)
         self.progress.setVisible(busy)
+        self._sync_calibration_visibility()
 
-    def _status(self, text):
+    def _status(self, text, *, level="info"):
         self.status.setText(text)
+        if self.status.property("level") != level:
+            self.status.setProperty("level", level)
+            repolish(self.status)
         if self._review_dialog is not None:
             self._review_dialog.set_status(text)
 
@@ -258,11 +295,11 @@ class MainWindow(QMainWindow):
         if (cancelled and not (keep_cancelled and value is not None)) or isinstance(error, Cancelled):
             self._remove_preview()
             self._status("分轨已取消，可选原曲或重试。" if callback == self._tracks_ready
-                         else "任务已取消，可以重试。")
+                         else "任务已取消，可以重试。", level="warning")
         elif error:
             self._remove_preview()
             LOG.warning("%s %s", error.stage, error.code)
-            self._status(f"{error} 可选原曲或重试。" if callback == self._tracks_ready else str(error))
+            self._status(f"{error} 可选原曲或重试。" if callback == self._tracks_ready else str(error), level="error")
         else:
             callback(value)
         self._sync_controls()
@@ -454,6 +491,8 @@ class MainWindow(QMainWindow):
     def open_source(self, source: Path):
         source = Path(source)
         if self._thread is not None:
+            if not self._confirm_discard():
+                return
             self._pending_source = source
             self.cancel_job()
             return
@@ -561,19 +600,26 @@ class MainWindow(QMainWindow):
         if self.score is None or self.score.melody != score.melody:
             self._auto_program = None
         self.score = score
+        index = self.analysis_input.findData(self.analysis.options.track) if self.analysis else -1
+        source = self.analysis_input.itemText(index) if index >= 0 else "原曲"
+        title = self.project_path.stem if self.project_path else Path(self.source_name).stem
+        self.score_view.set_header(title, source)
         self.score_view.set_score(score)
         self._refresh_editor()
         self.bpm.setValue(score.settings.bpm)
         self.offset.setValue(score.settings.first_beat_s)
         self.key.setCurrentIndex(score.settings.tonic_pc)
-        index = self.analysis_input.findData(self.analysis.options.track)
-        source = self.analysis_input.itemText(index) if index >= 0 else "原曲"
         message = f"{source}简谱，{len(score.measures)} 小节，{len(score.grid.notes)} 个音符。"
+        warn = False
         if not calibrated:
             message += "拍点证据不足，当前使用 120 BPM，请手动校准。"
+            warn = True
         if (_overlap_fraction(score) if overlap is None else overlap) > HEAVY_OVERLAP:
             message += "重叠音较多，可能含伴奏或和弦。"
-        self._status(message + notice)
+            warn = True
+        if notice:
+            warn = True
+        self._status(message + notice, level="warning" if warn else "success")
 
     def apply_calibration(self):
         if self.score is None or self._thread is not None:
@@ -598,7 +644,7 @@ class MainWindow(QMainWindow):
         self._play_media(self.media, self.original_button.text())
 
     def _play_media(self, media, label):
-        self._stop_player()
+        self._stop_player(keep_playhead_ui=True)
         ffmpeg = self.tools.ffmpeg
         target = self.workdir / f"original-{uuid4().hex}.wav"
         self._preview_path = target
@@ -658,7 +704,7 @@ class MainWindow(QMainWindow):
         if native_index is not None:
             self._play_media(self.native_tracks[native_index], label)
             return
-        self._stop_player()
+        self._stop_player(keep_playhead_ui=True)
         self._play_rendered(self.stems.tracks()[selected], label)
         self._sync_controls()
 
@@ -689,9 +735,9 @@ class MainWindow(QMainWindow):
     def play(self, *, original_timing=True):
         if self.score is None or self._thread is not None:
             return
-        self._stop_player()
+        self._stop_player(keep_playhead_ui=True)
         if not self.tools.soundfont and PROGRAMS.get(self.instrument.currentText()) != GUZHENG_PROGRAM:
-            self._status("请在工具设置中选择包含所需乐器的 SF2 音源。")
+            self._status("请在工具设置中选择包含所需乐器的 SF2 音源。", level="warning")
             self._sync_controls()
             return
         score, resolve = self.score, self._instrument_task()
@@ -760,12 +806,13 @@ class MainWindow(QMainWindow):
         if self._playing == "演奏":
             self.play()
 
-    def _stop_player(self):
+    def _stop_player(self, *, keep_playhead_ui=False):
         player, self._player = self._player, None
         self._playing = None
-        self.timeline.setValue(0)
-        self.time_label.setText("00:00 / 00:00")
-        set_transport_paused(self.pause_button, False)
+        if not keep_playhead_ui:
+            self.timeline.setValue(0)
+            self.time_label.setText("00:00 / 00:00")
+        set_transport_paused(self.pause_button, False, stopped=True)
         self.score_view.set_active_note(None)
         if player is not None:
             player.stop()
@@ -842,6 +889,12 @@ class MainWindow(QMainWindow):
         self._update_title()
 
     def _confirm_discard(self, continuation=None):
+        if self._thread is not None:
+            return QMessageBox.question(
+                self, "中断当前任务", "后台任务正在运行，打开新文件将取消当前任务，继续？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            ) == QMessageBox.StandardButton.Yes
         if not self._dirty:
             return True
         answer = QMessageBox.question(
@@ -877,9 +930,15 @@ class MainWindow(QMainWindow):
         self.pitch_range.setCurrentIndex(0)
         self.source_label.hide()
         self.calibration_toggle.setChecked(False)
+        self.score_view.set_header("", "")
+        self.score_view.set_uncertain_notes(())
         self.score_view.set_media_available(False)
         self.score_view.set_score(None)
         self._refresh_editor()
+
+    def clear_recent(self):
+        self.settings.setValue("projects/recent", [])
+        self._load_recent()
 
     def _load_recent(self):
         paths = self.settings.value("projects/recent", [], list)
@@ -888,16 +947,20 @@ class MainWindow(QMainWindow):
         metrics = menu.fontMetrics()
         self.recent_list.clear()
         for recent in map(Path, paths[:8]):
+            exists = recent.exists()
             name = metrics.elidedText(recent.stem, Qt.TextElideMode.ElideMiddle, 360).replace("&", "&&")
             action = menu.addAction(name, lambda _checked=False, path=recent: self.open_source(path))
-            action.setToolTip(str(recent))
+            action.setToolTip(str(recent) if exists else f"文件不存在：{recent}")
             if self.recent_list.count() < 3:
-                item = QListWidgetItem(recent.stem)
+                label = recent.stem if exists else f"{recent.stem}（文件已移动或删除）"
+                item = QListWidgetItem(label)
                 item.setData(Qt.ItemDataRole.UserRole, str(recent))
-                item.setToolTip(str(recent))
-                item.setSizeHint(QSize(0, 30))
+                item.setToolTip(str(recent) if exists else f"文件不存在：{recent}")
+                if not exists:
+                    item.setForeground(QBrush(QColor(COLORS["disabled"])))
+                item.setSizeHint(QSize(0, 32))
                 self.recent_list.addItem(item)
-        self.recent_list.setFixedHeight(self.recent_list.count() * 30 + 8)
+        self.recent_list.setFixedHeight(self.recent_list.count() * 32 + 8)
         self.start_recent.setVisible(bool(paths))
         menu.menuAction().setVisible(bool(paths))
 
@@ -983,26 +1046,44 @@ class MainWindow(QMainWindow):
 
         self._start("正在保存项目…", lambda cancel, _: save_project(project, path, self.tools.ffmpeg, cancel), saved)
 
+    def _duration_s(self) -> float:
+        if self.analysis is not None:
+            return self.analysis.duration_s
+        if self.media is not None and self.media.duration_s is not None:
+            return self.media.duration_s
+        if self.score and self.score.melody:
+            return max(note.end_s for note in self.score.melody)
+        return 0.0
+
     def _refresh_editor(self):
         self.note_table.blockSignals(True)
         notes = self.score.melody if self.score else ()
         self.note_table.setRowCount(len(notes))
         names = ("C", "C♯", "D", "E♭", "E", "F", "F♯", "G", "A♭", "A", "B♭", "B")
+        self._uncertain_rows = []
+        uncertain_ids = set()
         for row, note in enumerate(notes):
             uncertain = self.analysis is not None and any(
                 r.start_s < note.end_s and r.end_s > note.start_s for r in self.analysis.uncertain)
+            if uncertain:
+                self._uncertain_rows.append(row)
+                uncertain_ids.add(note.id)
             values = (f"{note.start_s:.3f}", f"{note.end_s:.3f}", str(note.midi),
-                      f"{names[note.midi % 12]}{note.midi // 12 - 1}" + (" · 待复核" if uncertain else ""), str(note.velocity))
+                      f"{names[note.midi % 12]}{note.midi // 12 - 1}" + ("  ·  待复核" if uncertain else ""), str(note.velocity))
             for column, value in enumerate(values):
                 item = QTableWidgetItem(value)
                 item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                 item.setData(Qt.ItemDataRole.UserRole, note.id)
                 if uncertain:
                     item.setToolTip("音高证据偏弱，请对照原声确认；这不是准确率。")
+                    item.setBackground(QBrush(QColor(COLORS["warning_bg"])))
+                    if column == 3:
+                        item.setForeground(QBrush(QColor(COLORS["warning"])))
                 if column == 3:
                     item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
                 self.note_table.setItem(row, column, item)
         self.note_table.blockSignals(False)
+        self.score_view.set_uncertain_notes(uncertain_ids)
 
     def _record_change(self):
         self._undo.append((self.score, self._edited_notes))
@@ -1029,77 +1110,174 @@ class MainWindow(QMainWindow):
         notes = list(self.score.melody)
         previous = notes[row]
         fields = {0: "start_s", 1: "end_s", 2: "midi", 4: "velocity"}
+        duration_s = self._duration_s()
         try:
             value = float(self.note_table.item(row, column).text()) if column < 2 else int(self.note_table.item(row, column).text())
             note = replace(previous, **{fields[column]: value})
             if (not all(map(math.isfinite, (note.start_s, note.end_s)))
-                    or not 0 <= note.start_s < note.end_s <= self.analysis.duration_s
-                    or not 0 <= note.midi <= 127 or not 1 <= note.velocity <= 127
-                    or any(n.id != note.id and min(n.end_s, note.end_s) - max(n.start_s, note.start_s) > 0.0001 for n in notes)):
-                raise ValueError
-        except ValueError:
+                    or not 0 <= note.start_s < note.end_s <= duration_s
+                    or not 0 <= note.midi <= 127 or not 1 <= note.velocity <= 127):
+                raise ValueError(f"输入超出范围：时间须在 0–{duration_s:.3f} 秒内且开始 < 结束，MIDI 为 0–127，力度为 1–127。")
+            conflict = next((
+                (idx + 1, other) for idx, other in enumerate(notes)
+                if other.id != note.id and min(other.end_s, note.end_s) - max(other.start_s, note.start_s) > 0.0001
+            ), None)
+            if conflict is not None:
+                c_row, other = conflict
+                raise ValueError(f"时间冲突：与第 {c_row} 行音符（{other.start_s:.3f}–{other.end_s:.3f} 秒）重叠。")
+        except ValueError as error:
             self._refresh_editor()
-            self._status("请输入有效音符。起止时间须在音轨内且互不重叠，MIDI 音高为 0–127，力度为 1–127。")
+            msg = str(error) or "请输入有效数字。MIDI 音高为 0–127，力度为 1–127。"
+            if "could not convert" in msg or "invalid literal" in msg:
+                msg = "请输入有效数字。时间须为秒数，MIDI 为 0–127，力度为 1–127。"
+            self._status(msg, level="error")
             return
         notes[row] = note
         self._apply_notes(notes)
-        self._select_note(note.id)
+        self._select_notes((note.id,))
 
     def _select_note(self, note_id):
-        if self.score:
-            for row, note in enumerate(self.score.melody):
-                if note.id == note_id:
-                    self.note_table.selectRow(row)
-                    break
+        self._select_notes((note_id,))
+
+    def _select_notes(self, note_ids):
+        if not self.score:
+            return
+        targets = set(note_ids)
+        self.note_table.clearSelection()
+        from PySide6.QtCore import QItemSelectionModel
+        selection = self.note_table.selectionModel()
+        first_row = -1
+        for row, note in enumerate(self.score.melody):
+            if note.id in targets:
+                if first_row < 0:
+                    first_row = row
+                selection.select(
+                    self.note_table.model().index(row, 0),
+                    QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows,
+                )
+        if first_row >= 0:
+            self.note_table.setCurrentCell(first_row, 0, QItemSelectionModel.SelectionFlag.NoUpdate)
 
     def _score_clicked(self, note_id):
         self._select_note(note_id)
-        if self._player and self.score:
-            self._player.setPosition(round(self._note_times()[note_id][0] * 1000))
+        if self.score:
+            start_s = self._note_times()[note_id][0]
+            self._playhead_ms = round(start_s * 1000)
+            if self._player:
+                self._player.setPosition(self._playhead_ms)
+            else:
+                duration_ms = round(self._duration_s() * 1000)
+                self.time_label.setText(
+                    f"{self._playhead_ms // 60000:02d}:{self._playhead_ms // 1000 % 60:02d} / "
+                    f"{duration_ms // 60000:02d}:{duration_ms // 1000 % 60:02d}"
+                )
+                self._status(f"已定位到 {start_s:.2f} 秒，按 Space 或点击播放可从此起播。")
 
     def _note_selected(self):
-        row = self._selected_row()
-        if self.score and 0 <= row < len(self.score.melody):
-            self.score_view.set_active_note(self.score.melody[row].id)
+        rows = self._selected_rows()
+        if self.score and rows and 0 <= rows[0] < len(self.score.melody):
+            self.score_view.set_active_note(self.score.melody[rows[0]].id)
+        if len(rows) > 1:
+            self.selection_hint.setText(f"已选中 {len(rows)} 个音符，可批量移调或按 Delete 删除")
+        else:
+            self.selection_hint.setText("支持 Shift / Ctrl 多选批量移调或删除")
+        self._sync_controls()
+
+    def _selected_rows(self):
+        return sorted({item.row() for item in self.note_table.selectedItems()})
 
     def _selected_row(self):
-        items = self.note_table.selectedItems()
-        return items[0].row() if items else -1
+        rows = self._selected_rows()
+        return rows[0] if rows else -1
 
     def transpose_note(self, amount):
-        row = self._selected_row()
-        if self.score is None or self._thread is not None or not 0 <= row < len(self.score.melody):
+        rows = [r for r in self._selected_rows() if self.score and 0 <= r < len(self.score.melody)]
+        if self.score is None or self._thread is not None or not rows:
             return
-        note = self.score.melody[row]
-        if 0 <= note.midi + amount <= 127:
-            notes = list(self.score.melody)
-            notes[row] = replace(note, midi=note.midi + amount)
-            self._apply_notes(notes)
-            self._select_note(note.id)
+        notes = list(self.score.melody)
+        changed = []
+        for row in rows:
+            note = notes[row]
+            target_midi = note.midi + amount
+            if 0 <= target_midi <= 127:
+                notes[row] = replace(note, midi=target_midi)
+                changed.append(note.id)
+        if not changed:
+            self._status("所选音符已达到 MIDI 音高边界（0–127）。", level="warning")
+            return
+        self._apply_notes(notes)
+        self._select_notes(changed)
 
     def delete_note(self):
-        row = self._selected_row()
-        if self.score and self._thread is None and 0 <= row < len(self.score.melody):
-            notes = list(self.score.melody)
-            del notes[row]
+        rows = [r for r in self._selected_rows() if self.score and 0 <= r < len(self.score.melody)]
+        if self.score and self._thread is None and rows:
+            row_set = set(rows)
+            notes = [note for idx, note in enumerate(self.score.melody) if idx not in row_set]
             self._apply_notes(notes)
+            if notes:
+                next_row = min(rows[0], len(notes) - 1)
+                self._select_note(notes[next_row].id)
 
     def add_note(self):
         if self.score is None or self._thread is not None:
             return
-        cursor = 0.0
-        for note in self.score.melody:
-            if note.start_s - cursor >= 0.125:
-                break
-            cursor = note.end_s
-        end = min(cursor + 0.25, self.analysis.duration_s,
-                  next((n.start_s for n in self.score.melody if n.start_s > cursor), self.analysis.duration_s))
-        if end - cursor < 0.05:
-            self._status("音轨中没有可插入的空隙，请先调整相邻音符的时间。")
+        duration_s = self._duration_s()
+        melody_notes = self.score.melody
+        anchor = 0.0
+        selected_row = self._selected_row()
+        if 0 <= selected_row < len(melody_notes):
+            anchor = melody_notes[selected_row].end_s
+        elif self._playhead_ms > 0:
+            anchor = self._playhead_ms / 1000.0
+
+        def find_gap(start_from: float):
+            cursor = start_from
+            for note in melody_notes:
+                if note.end_s <= cursor:
+                    continue
+                if note.start_s - cursor >= 0.05:
+                    return cursor, min(cursor + 0.25, note.start_s, duration_s)
+                cursor = max(cursor, note.end_s)
+            if duration_s - cursor >= 0.05:
+                return cursor, min(cursor + 0.25, duration_s)
+            return None
+
+        gap = find_gap(anchor) or (find_gap(0.0) if anchor > 0 else None)
+        if gap is None:
+            self._status("音轨中没有可插入的空隙，请先调整相邻音符的时间。", level="warning")
             return
-        note = NoteEvent(uuid4().hex, cursor, end, 60, 1.0, 80)
-        self._apply_notes((*self.score.melody, note))
+        cursor, end = gap
+        pitch = melody_notes[selected_row].midi if 0 <= selected_row < len(melody_notes) else 60
+        note = NoteEvent(uuid4().hex, cursor, end, pitch, 1.0, 80)
+        self._apply_notes((*melody_notes, note))
         self._select_note(note.id)
+        row = self._selected_row()
+        if row >= 0:
+            self.note_table.scrollToItem(self.note_table.item(row, 0))
+
+    def play_from_selected_note(self):
+        row = self._selected_row()
+        if self.score is None or self._thread is not None or not 0 <= row < len(self.score.melody):
+            return
+        self._playhead_ms = round(self.score.melody[row].start_s * 1000)
+        if self._can_play_score():
+            self.play()
+        else:
+            self.play_original()
+
+    def jump_next_uncertain(self):
+        if not self._uncertain_rows or self.score is None:
+            return
+        current = self._selected_row()
+        target = next((r for r in self._uncertain_rows if r > current), self._uncertain_rows[0])
+        self._select_note(self.score.melody[target].id)
+        item = self.note_table.item(target, 0)
+        if item is not None:
+            self.note_table.scrollToItem(item)
+        note = self.score.melody[target]
+        self._playhead_ms = round(note.start_s * 1000)
+        self._status(f"待复核音符（第 {target + 1} 行，{note.start_s:.2f}–{note.end_s:.2f} 秒），可点击「从选中起播」对照试听。",
+                     level="warning")
 
     def undo(self):
         if self._thread is None and self._undo:
@@ -1138,6 +1316,11 @@ class MainWindow(QMainWindow):
                 self._player.pause()
             else:
                 self._player.play()
+        elif self.media is not None and self._thread is None:
+            if self._can_play_score():
+                self.play()
+            else:
+                self.play_original()
 
     def seek(self):
         if self._player:
@@ -1200,12 +1383,12 @@ class MainWindow(QMainWindow):
     def show_help(self):
         QMessageBox.information(self, "使用说明",
             "1. 导入音频或视频。多轨文件会列出音轨，单轨文件可用 Demucs 自动分轨。\n"
-            "2. 选择音轨，试听后点击「生成简谱」。清唱或独奏可直接选原曲。\n"
-            "3. 在音符编辑页修正音高、起止时间和力度，Ctrl+Z 可撤销。\n"
-            "4. 演奏保留原始节奏，音色默认匹配原曲，也可手动选择；点击音符可定位。\n"
-            "5. Ctrl+S 保存项目。项目包含原曲、分轨和音符，可离线恢复。\n"
-            "6. 音频复核结果中可直接对照试听，并应用候选到简谱。「查看详情」可定位音符。\n"
-            "7. 复核结果保留到本次使用结束。关闭结果窗口后，再次点音频复核即可继续。\n\n"
+            "2. 先在上方选择音轨，可试听后再点击「生成简谱」。清唱或独奏可直接选原曲。\n"
+            "3. 简谱画布中橙色标记为待复核音符，支持 Ctrl+滚轮 缩放；点击音符可设定起播位置。\n"
+            "4. 在音符编辑页支持 Shift/Ctrl 多选批量移调或按 Delete 删除，也可点击「下一个待复核」和「从选中起播」。\n"
+            "5. 按 Space 开始/暂停播放；演奏保留原始节奏，切换原曲与演奏时保留当前播放进度。\n"
+            "6. Ctrl+S 保存项目。项目包含原曲、分轨和音符，可离线恢复。\n"
+            "7. 音频复核结果中可直接对照试听并应用候选，「查看详情」可定位音符或导出记录。\n\n"
             "媒体文件最大 1 GB，音轨最长 120 秒。简谱采用固定 4/4 拍和恒定速度。")
 
     def closeEvent(self, event):

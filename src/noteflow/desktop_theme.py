@@ -21,12 +21,21 @@ COLORS = {
     "accent_hover": "#c0c9ff",
     "accent_ink": "#1c254e",
     "focus": "#aab6ff",
+    "warning": "#f5c469",
+    "warning_bg": "#3a311e",
+    "warning_border": "#6d5628",
+    "error": "#f08a8a",
+    "error_bg": "#3b2326",
+    "error_border": "#7a3d44",
+    "success": "#7dd3a8",
+    "success_bg": "#1e352a",
+    "success_border": "#2f6148",
 }
 
 
 STYLE = Template("""
 QWidget { font-family: "Microsoft YaHei UI"; font-size: 13px; }
-QMainWindow, QWidget#workspace, QWidget#startPage { background: ${window}; }
+QMainWindow, QDialog, QWidget#workspace, QWidget#startPage { background: ${window}; color: ${text}; }
 QFrame#toolbar, QWidget#editorTools, QWidget#calibration { background: ${surface}; }
 QFrame#startCard, QFrame#tracks, QListWidget#recent {
     background: ${surface}; border: 1px solid ${line}; border-radius: 8px;
@@ -39,6 +48,40 @@ QLabel#recentTitle { color: ${muted}; font-weight: bold; }
 QLabel#caption { color: ${muted}; font-size: 12px; }
 QLabel#hint { color: ${muted}; font-size: 14px; }
 QLabel#time { color: ${muted}; font-family: "Consolas"; font-size: 12px; }
+QLabel#status { color: ${muted}; font-size: 12px; padding: 1px 6px; border-radius: 4px; }
+QLabel#status[level="warning"] {
+    color: ${warning}; background: ${warning_bg}; border: 1px solid ${warning_border};
+}
+QLabel#status[level="error"] {
+    color: ${error}; background: ${error_bg}; border: 1px solid ${error_border};
+}
+QLabel#status[level="success"] {
+    color: ${success}; background: ${success_bg}; border: 1px solid ${success_border};
+}
+QLabel#playingBadge {
+    color: ${accent_hover}; background: ${pressed}; border: 1px solid ${line};
+    border-radius: 4px; padding: 2px 8px; font-size: 12px;
+}
+QLabel#errorLabel { color: ${error}; font-size: 12px; }
+QGroupBox {
+    color: ${muted}; font-weight: bold; border: 1px solid ${line};
+    border-radius: 8px; margin-top: 10px; padding: 14px 12px 10px 12px;
+    background: ${surface};
+}
+QGroupBox::title {
+    subcontrol-origin: margin; subcontrol-position: top left;
+    left: 10px; padding: 0 6px; color: ${muted};
+}
+QLineEdit, QSpinBox, QDoubleSpinBox, QPlainTextEdit {
+    color: ${text}; background: ${control}; border: 1px solid ${line};
+    border-radius: 6px; padding: 4px 8px;
+}
+QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QPlainTextEdit:focus {
+    border-color: ${focus};
+}
+QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled, QPlainTextEdit:disabled {
+    color: ${disabled}; background: ${surface};
+}
 QPushButton {
     color: ${text}; background: ${control}; border: 1px solid ${line};
     border-radius: 6px; padding: 0 11px;
@@ -55,6 +98,13 @@ QPushButton#track { padding: 0 8px; color: ${muted}; border-radius: 4px; }
 QPushButton#track:checked, QPushButton#quiet:checked {
     color: ${accent_hover}; background: ${pressed};
 }
+QPushButton#quiet[hasReview="true"] {
+    color: ${accent_hover}; background: ${pressed}; border: 1px solid ${accent};
+}
+QPushButton#warning {
+    color: ${warning}; background: ${warning_bg}; border: 1px solid ${warning_border};
+}
+QPushButton#warning:hover { background: #4a3d24; }
 QPushButton#primary {
     color: ${accent_ink}; background: ${accent}; border-color: ${accent};
     padding: 0 14px; font-weight: bold;
@@ -70,6 +120,7 @@ QComboBox {
     color: ${text}; background: ${control}; border: 1px solid ${line};
     border-radius: 6px; padding: 0 23px 0 8px;
 }
+QComboBox[prompt="true"] { border: 1px solid ${accent}; }
 QComboBox:hover { background: ${hover}; }
 QComboBox:disabled { color: ${disabled}; }
 QComboBox::drop-down { width: 22px; border: none; background: transparent; }
@@ -141,6 +192,13 @@ def apply_theme(window):
     window.setStyleSheet(STYLE)
 
 
+def repolish(widget):
+    style = widget.style()
+    style.unpolish(widget)
+    style.polish(widget)
+    widget.update()
+
+
 class ComboBox(QComboBox):
     def paintEvent(self, event):
         super().paintEvent(event)
@@ -166,6 +224,7 @@ _ICON_LINES = {
     "stop": (((5, 5), (15, 5), (15, 15), (5, 15), (5, 5)),),
     "volume": (((3, 8), (6, 8), (10, 5), (10, 15), (6, 12), (3, 12), (3, 8)),
                ((13, 7), (14.5, 10), (13, 13)), ((15, 5), (17.5, 10), (15, 15))),
+    "close": (((6, 6), (14, 14)), ((14, 6), (6, 14))),
 }
 
 

@@ -5,7 +5,7 @@ from pathlib import Path
 from PySide6.QtCore import Qt, QUrl, Signal
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
-    QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel, QListWidget, QPlainTextEdit,
+    QDialog, QFileDialog, QFrame, QGroupBox, QHBoxLayout, QLabel, QListWidget, QPlainTextEdit,
     QPushButton, QSlider, QVBoxLayout, QWidget,
 )
 
@@ -15,6 +15,11 @@ from .review_edit import latest_issues, note_changes
 
 KIND_TEXT = {"pitch": "音高", "octave": "八度", "rhythm": "节奏", "fragmentation": "连贯性",
              "wrong_voice": "声部", "missing_notes": "漏音"}
+
+
+def _format_ms(milliseconds: int) -> str:
+    total = max(0, milliseconds // 1000)
+    return f"{total // 60:02d}:{total % 60:02d}"
 
 
 class ReviewReportDialog(QDialog):
@@ -28,29 +33,33 @@ class ReviewReportDialog(QDialog):
     def __init__(self, parent, result, current_notes):
         super().__init__(parent)
         self.setWindowTitle("复核结果与乐谱修改")
-        self.resize(650, 240)
+        self.setMinimumWidth(640)
+        self.resize(680, 290)
         self.current = current_notes
         self.signature = fingerprint(current_notes)
         self.busy = False
         self.paths = ()
+        self.first = 0.0
+        self.last = 0.0
+        self._audio_cache: dict[tuple, tuple] = {}
         self.resume_position = 0
 
         layout = QVBoxLayout(self)
-        layout.setSizeConstraint(QVBoxLayout.SizeConstraint.SetFixedSize)
+        layout.setSpacing(10)
         self.header = QLabel()
         self.header.setTextFormat(Qt.TextFormat.PlainText)
         self.header.setWordWrap(True)
-        self.header.setMinimumWidth(600)
         layout.addWidget(self.header)
 
-        self.candidate_panel = QWidget()
+        self.candidate_panel = QGroupBox("候选试听与对比")
         panel = QVBoxLayout(self.candidate_panel)
-        panel.setContentsMargins(0, 0, 0, 0)
+        panel.setSpacing(8)
         selection = QHBoxLayout()
         label = QLabel("修改候选")
+        label.setObjectName("caption")
         self.candidate_list = ComboBox()
         self.candidate_list.setAccessibleName("局部修改候选")
-        self.candidate_list.setMinimumHeight(36)
+        self.candidate_list.setMinimumHeight(34)
         label.setBuddy(self.candidate_list)
         selection.addWidget(label)
         selection.addWidget(self.candidate_list, 1)
@@ -72,62 +81,79 @@ class ReviewReportDialog(QDialog):
             button = QPushButton(name)
             button.setObjectName("track")
             button.setCheckable(True)
-            button.setMinimumHeight(36)
+            button.setMinimumHeight(34)
             button.clicked.connect(lambda _, i=index: self._choose_track(i))
             self.track_buttons.append(button)
             tracks.addWidget(button, 1)
         controls = QHBoxLayout()
         controls.addWidget(track_group, 1)
         self.stop = QPushButton("停止")
-        self.stop.setMinimumHeight(36)
+        self.stop.setMinimumHeight(34)
         self.stop.clicked.connect(self.player.stop)
         controls.addWidget(self.stop)
         panel.addLayout(controls)
+
+        timeline_row = QHBoxLayout()
+        timeline_row.setSpacing(8)
         self.timeline = QSlider(Qt.Orientation.Horizontal)
         self.timeline.setAccessibleName("对照试听进度")
         self.timeline.sliderReleased.connect(lambda: self.player.setPosition(self.timeline.value()))
         self.player.positionChanged.connect(self._position_changed)
-        panel.addWidget(self.timeline)
+        self.time_label = QLabel("00:00 / 00:00")
+        self.time_label.setObjectName("time")
+        timeline_row.addWidget(self.timeline, 1)
+        timeline_row.addWidget(self.time_label)
+        panel.addLayout(timeline_row)
         layout.addWidget(self.candidate_panel)
 
         self.status = QLabel()
+        self.status.setObjectName("caption")
         self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.status.setWordWrap(True)
         self.status.setAccessibleName("复核操作状态")
         layout.addWidget(self.status)
 
-        self.details = QWidget()
+        self.details = QGroupBox("疑点与改动详情")
         details = QVBoxLayout(self.details)
-        details.setContentsMargins(0, 0, 0, 0)
+        details.setSpacing(8)
+        detail_header = QHBoxLayout()
+        detail_hint = QLabel("选中疑点可定位到音符编辑页对应位置")
+        detail_hint.setObjectName("caption")
+        detail_header.addWidget(detail_hint, 1)
+        self.locate = QPushButton("定位音符")
+        self.locate.setMinimumHeight(28)
+        self.locate.clicked.connect(self._locate)
+        self.export_button = QPushButton("导出记录…")
+        self.export_button.setMinimumHeight(28)
+        self.export_button.clicked.connect(self.export)
+        detail_header.addWidget(self.locate)
+        detail_header.addWidget(self.export_button)
+        details.addLayout(detail_header)
+
         self.issue_list = QListWidget()
         self.issue_list.setAccessibleName("复核疑点列表")
-        self.issue_list.setMaximumHeight(108)
+        self.issue_list.setMinimumHeight(76)
+        self.issue_list.setMaximumHeight(120)
         details.addWidget(self.issue_list)
         self.issue_detail = QPlainTextEdit()
         self.issue_detail.setReadOnly(True)
         self.issue_detail.setAccessibleName("复核疑点与音符改动")
-        self.issue_detail.setFixedHeight(128)
-        details.addWidget(self.issue_detail)
-        detail_actions = QHBoxLayout()
-        self.locate = QPushButton("定位音符")
-        self.locate.clicked.connect(self._locate)
-        self.export_button = QPushButton("导出记录…")
-        self.export_button.clicked.connect(self.export)
-        detail_actions.addWidget(self.locate)
-        detail_actions.addWidget(self.export_button)
-        detail_actions.addStretch()
-        details.addLayout(detail_actions)
+        self.issue_detail.setMinimumHeight(110)
+        details.addWidget(self.issue_detail, 1)
         self.details.hide()
-        layout.addWidget(self.details)
+        layout.addWidget(self.details, 1)
 
         actions = QHBoxLayout()
+        actions.setSpacing(8)
         self.details_toggle = QPushButton("查看详情")
         self.details_toggle.setCheckable(True)
         self.details_toggle.setObjectName("quiet")
+        self.details_toggle.setMinimumHeight(34)
         self.details_toggle.toggled.connect(self._toggle_details)
         actions.addWidget(self.details_toggle)
         self.restart = QPushButton("重新复核…")
         self.restart.setObjectName("quiet")
+        self.restart.setMinimumHeight(34)
         self.restart.clicked.connect(self.restart_requested)
         actions.addWidget(self.restart)
         actions.addStretch()
@@ -151,6 +177,11 @@ class ReviewReportDialog(QDialog):
         self.set_result(result)
         self.close_button.setFocus()
 
+    def _candidate_key(self, candidate):
+        if candidate is None:
+            return None
+        return (candidate.title, candidate.start_s, candidate.end_s, fingerprint(candidate.notes))
+
     def set_result(self, result):
         self.result = result
         self.issues = latest_issues(result)
@@ -166,7 +197,9 @@ class ReviewReportDialog(QDialog):
         self.issue_list.blockSignals(False)
         self.candidate_list.blockSignals(True)
         self.candidate_list.clear()
-        self.candidate_list.addItems([c.title for c in self.candidates])
+        for candidate in self.candidates:
+            count = len(note_changes(self.current, candidate.notes))
+            self.candidate_list.addItem(f"{candidate.title}（{count} 处改动）")
         self.candidate_list.blockSignals(False)
         self._candidate_changed()
         self.set_busy(self.busy)
@@ -198,6 +231,10 @@ class ReviewReportDialog(QDialog):
     def _toggle_details(self, shown):
         self.details_toggle.setText("收起详情" if shown else "查看详情")
         self.details.setVisible(shown)
+        if shown and self.height() < 520:
+            self.resize(max(self.width(), 680), 540)
+        elif not shown:
+            self.resize(self.width(), max(260, self.sizeHint().height()))
 
     def _refresh_details(self, *_):
         row = self.issue_list.currentRow()
@@ -217,7 +254,17 @@ class ReviewReportDialog(QDialog):
         self.issue_detail.setPlainText("\n".join(text).strip() or "没有可定位的疑点。")
 
     def _candidate_changed(self, *_):
-        self._clear_audio()
+        self._stop_audio_keep_cache()
+        cached = self._audio_cache.get(self._candidate_key(self.candidate))
+        if cached and all(Path(p).exists() for p in cached[0]):
+            self.paths, self.first, self.last = cached
+            duration_ms = round((self.last - self.first) * 1000)
+            self.timeline.setRange(0, duration_ms)
+            self.time_label.setText(f"00:00 / {_format_ms(duration_ms)}")
+        else:
+            self.paths = ()
+            self.timeline.setRange(0, 0)
+            self.time_label.setText("00:00 / 00:00")
         if self.candidate:
             count = len(note_changes(self.current, self.candidate.notes))
             self.set_status(f"{count} 处音符变化 · 应用后可用 Ctrl+Z 撤销")
@@ -259,17 +306,26 @@ class ReviewReportDialog(QDialog):
 
     def play_audition(self, value, index):
         self.paths, self.first, self.last = value
-        self.timeline.setRange(0, round((self.last - self.first) * 1000))
+        key = self._candidate_key(self.candidate)
+        if key is not None:
+            self._audio_cache[key] = value
+        duration_ms = round((self.last - self.first) * 1000)
+        self.timeline.setRange(0, duration_ms)
+        self.time_label.setText(f"00:00 / {_format_ms(duration_ms)}")
         self._choose_track(index)
 
-    def _clear_audio(self):
-        self.paths = ()
+    def _stop_audio_keep_cache(self):
         self.player.stop()
         self.player.setSource(QUrl())
-        self.timeline.setRange(0, 0)
         self.timeline.setEnabled(False)
         for button in self.track_buttons:
             button.setChecked(False)
+
+    def _clear_audio(self):
+        self.paths = ()
+        self._stop_audio_keep_cache()
+        self.timeline.setRange(0, 0)
+        self.time_label.setText("00:00 / 00:00")
 
     def _loaded(self, status):
         if status == QMediaPlayer.MediaStatus.LoadedMedia:
@@ -279,6 +335,8 @@ class ReviewReportDialog(QDialog):
     def _position_changed(self, milliseconds):
         if not self.timeline.isSliderDown():
             self.timeline.setValue(milliseconds)
+        total = max(self.timeline.maximum(), self.player.duration())
+        self.time_label.setText(f"{_format_ms(milliseconds)} / {_format_ms(total)}")
 
     def _playback_state(self, state):
         self.stop.setEnabled(not self.busy and state != QMediaPlayer.PlaybackState.StoppedState)

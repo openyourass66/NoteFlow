@@ -770,3 +770,84 @@ def test_save_then_close_waits_for_project_write(app, window, tmp_path, monkeypa
     window.close()
     wait_for(app, lambda: window._thread is None and not window.isVisible())
     assert project.is_file()
+
+
+def test_ux_batch_edit_playhead_uncertain_and_calibration_visibility(app, window, tmp_path):
+    from PySide6.QtCore import QItemSelectionModel
+    from noteflow.options import AnalysisOptions, UncertainRegion
+    from noteflow.score import ScoreSettings, build_score
+
+    media = MediaInfo(tmp_path / "ux.wav", 0, "pcm_s16le", "wav", 10.0)
+    window._imported((media,))
+    window._sync_controls()
+    assert "选择音轨" in window.score_view._empty_message
+    select_track(window, "original")
+    assert "点击上方「生成简谱」" in window.score_view._empty_message
+
+    notes = (
+        NoteEvent("n1", 0.0, 0.45, 60, 0.9, 80),
+        NoteEvent("n2", 0.5, 0.95, 62, 0.3, 80),
+        NoteEvent("n3", 1.0, 1.45, 64, 0.9, 80),
+        NoteEvent("n4", 1.5, 1.95, 65, 0.25, 80),
+    )
+    uncertain = (UncertainRegion(0.5, 0.95, "弱"), UncertainRegion(1.5, 1.95, "弱"))
+    analysis = AnalysisResult(media, 10.0, notes, BeatEstimate(120, 0, True), 0.0,
+                              AnalysisOptions("instrument", 36, 96, "original"), uncertain)
+    window._generated(desktop.GeneratedScore(analysis, build_score(notes, ScoreSettings(120, 0, 0), 1)))
+    window._sync_controls()
+
+    assert window.score_view._uncertain_notes == {"n2", "n4"}
+    assert not window.next_uncertain_button.isHidden()
+
+    # Clicking a note while stopped sets playhead.
+    window._score_clicked("n3")
+    assert window._playhead_ms == 1000
+
+    # Calibration bar hides on Note Editor tab and returns on Score tab.
+    window.calibration_toggle.setChecked(True)
+    assert window.calibration_bar.isVisible()
+    window.tabs.setCurrentIndex(1)
+    assert not window.calibration_bar.isVisible()
+    assert window.next_uncertain_button.isVisible()
+    window.tabs.setCurrentIndex(0)
+    assert window.calibration_bar.isVisible()
+
+    # Jump uncertain cycles through weak-evidence notes.
+    window.tabs.setCurrentIndex(1)
+    window.note_table.clearSelection()
+    window.jump_next_uncertain()
+    assert window._selected_row() == 1
+    window.jump_next_uncertain()
+    assert window._selected_row() == 3
+
+    # Multi-select batch transpose and batch delete with single undo.
+    window.note_table.clearSelection()
+    sel = window.note_table.selectionModel()
+    for row in (0, 1, 2, 3):
+        sel.select(window.note_table.model().index(row, 0),
+                   QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows)
+    window.transpose_note(12)
+    assert [n.midi for n in window.score.melody] == [72, 74, 76, 77]
+    window.undo()
+    assert [n.midi for n in window.score.melody] == [60, 62, 64, 65]
+
+    window.note_table.clearSelection()
+    for row in (0, 1):
+        sel.select(window.note_table.model().index(row, 0),
+                   QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows)
+    window.delete_note()
+    assert len(window.score.melody) == 2
+    window.undo()
+    assert len(window.score.melody) == 4
+
+    # Overlap error reports conflicting note row.
+    window.note_table.item(0, 1).setText("0.800")
+    assert "第 2 行" in window.status.text()
+    assert window.status.property("level") == "error"
+
+    # Clear recent works cleanly.
+    window.settings.setValue("projects/recent", [str(tmp_path / "a.noteflow")])
+    window._load_recent()
+    assert window.recent_list.count() == 1
+    window.clear_recent()
+    assert window.recent_list.count() == 0
