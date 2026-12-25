@@ -6,9 +6,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
 
-from .engines import ENGINE_LABELS, resolve_engine, transcribe_with_engine
+from .engines import ENGINE_LABELS, ENGINE_SAMPLE_RATES, resolve_engine, transcribe_with_engine
 from .errors import NoteFlowError
-from .media import MediaInfo, normalize, probe
+from .media import MediaInfo, decode_mono, normalize, probe
 from .notes import NoteEvent
 from .options import AnalysisOptions, UncertainRegion
 from .process import check_cancelled
@@ -71,7 +71,10 @@ def analyze_media(
         if progress:
             progress("正在识别音高…" if resolved == "basic" else f"正在使用{ENGINE_LABELS[resolved]}模型识别…")
         if resolved != "basic":
-            notes = transcribe_with_engine(resolved, source.path, audio.duration_s, inf_py,
+            engine_path = audio.path if center_focus else decode_mono(
+                source, directory / "engine.wav", ffmpeg, cancel, sample_rate=ENGINE_SAMPLE_RATES[resolved],
+            )
+            notes = transcribe_with_engine(resolved, engine_path, audio.duration_s, inf_py,
                                            effective_options, cancel=cancel, progress=progress)
             if not polyphonic and resolved in ("piano", "multi"):
                 notes = monophonic(notes)

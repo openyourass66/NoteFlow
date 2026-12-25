@@ -124,6 +124,19 @@ def test_transcribe_with_engine_requires_an_interpreter(tmp_path):
     assert (error.value.code, error.value.stage) == ("TOOL_NOT_FOUND", "transcribe")
 
 
+def test_transcribe_with_engine_preserves_stderr_summary(tmp_path, monkeypatch):
+    detail = "audioread.exceptions.NoBackendError"
+
+    def run(*args):
+        raise NoteFlowError("DECODE_FAILED", "transcribe", "Worker failed", detail=detail)
+
+    monkeypatch.setattr(engines, "run_tool", run)
+    with pytest.raises(NoteFlowError) as error:
+        engines.transcribe_with_engine("vocal", tmp_path / "engine.wav", 1, "inference-python", AnalysisOptions())
+    assert (error.value.code, error.value.stage, error.value.detail) == ("INFERENCE_FAILED", "transcribe", detail)
+    assert str(error.value) == f"歌声专用模型识别失败，请检查推理环境和模型权重。（{detail}）"
+
+
 def test_transcribe_with_engine_runs_isolated_and_cleans_output(tmp_path, monkeypatch):
     monkeypatch.setattr(engines, "model_directories", lambda: (tmp_path,))
     source = tmp_path / "original.wav"

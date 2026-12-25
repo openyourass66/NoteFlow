@@ -6,9 +6,10 @@ from threading import Event
 
 import pytest
 
-from noteflow import analysis, media, transcription
+from noteflow import analysis, engines, media, transcription
 from noteflow.__main__ import main
 from noteflow.errors import NoteFlowError
+from noteflow.options import AnalysisOptions
 from noteflow.score import ScoreSettings, build_score
 from poc.fixtures import melody, write_wave
 
@@ -216,12 +217,12 @@ def test_cli_stdout_is_json(samples, tools, capsys):
 def test_pipeline_explicit_specialized_engine_uses_original(tmp_path, monkeypatch, engine, mode):
     from noteflow import pipeline
     from noteflow.notes import NoteEvent
-    from noteflow.options import AnalysisOptions
     from types import SimpleNamespace
 
     info = media.MediaInfo(tmp_path / "mix.wav", 0, "pcm_s16le", "wav")
     options = AnalysisOptions(engine=engine, mode=mode)
     notes = (NoteEvent("a", 0, 1, 60, .85, 80, 0), NoteEvent("b", 0, .5, 67, .85, 90, 40))
+    decoded = tmp_path / "decoded.wav"
 
     def unexpected(*args, **kwargs):
         pytest.fail("Specialized inference must bypass separation and single-note pitch verification")
@@ -232,12 +233,19 @@ def test_pipeline_explicit_specialized_engine_uses_original(tmp_path, monkeypatc
         assert not kwargs["center_focus"]
         return SimpleNamespace(duration_s=1)
 
+    def decode(source, target, ffmpeg, cancel, *, sample_rate):
+        assert source == info
+        assert target.name == "engine.wav"
+        assert sample_rate == engines.ENGINE_SAMPLE_RATES[engine]
+        return decoded
+
     def transcribe(resolved, path, duration, python, actual_options, **kwargs):
-        assert (resolved, path, duration, python, actual_options) == (engine, info.path, 1, "inference", options)
+        assert (resolved, path, duration, python, actual_options) == (engine, decoded, 1, "inference", options)
         return notes
 
     monkeypatch.setattr(pipeline, "separate", unexpected)
     monkeypatch.setattr(analysis, "normalize", normalize)
+    monkeypatch.setattr(analysis, "decode_mono", decode)
     monkeypatch.setattr(analysis, "estimate", lambda audio: analysis.BeatEstimate())
     monkeypatch.setattr(analysis, "transcribe_with_engine", transcribe)
     monkeypatch.setattr(analysis, "refine_octaves", unexpected)
@@ -246,11 +254,50 @@ def test_pipeline_explicit_specialized_engine_uses_original(tmp_path, monkeypatc
     assert result.notes == (notes if mode == "polyphonic" else notes[:1])
 
 
+@pytest.mark.parametrize(("engine", "stream_index", "center_focus", "sample_rate"), [
+    ("multi", 1, False, 16000),
+    ("piano", 1, False, 16000),
+    ("vocal", 1, False, 44100),
+    ("multi", 2, False, 16000),
+    ("vocal", 1, True, media.SAMPLE_RATE),
+])
+def test_specialized_engine_receives_selected_mp4_stream_as_pcm(
+    samples, tools, tmp_path, monkeypatch, engine, stream_index, center_focus, sample_rate,
+):
+    monkeypatch.setenv("PATH", "")
+    assert shutil.which("ffmpeg") is None
+    info = next(track for track in media.probe_tracks(samples["mp4"], tools["ffprobe"])
+                if track.stream_index == stream_index)
+    paths = []
+
+    def transcribe(resolved, path, duration, python, options, **kwargs):
+        paths.append(path)
+        assert resolved == engine
+        assert path.name == ("analysis.wav" if center_focus else "engine.wav")
+        assert path.parent.parent == tmp_path
+        with wave.open(str(path), "rb") as wav:
+            assert (wav.getnchannels(), wav.getsampwidth(), wav.getframerate()) == (1, 2, sample_rate)
+            frames = wav.getnframes()
+            assert frames / sample_rate == pytest.approx(duration, abs=0.01)
+            assert any(wav.readframes(frames)) == (stream_index == 1)
+        return ()
+
+    if center_focus:
+        def unexpected_decode(*args, **kwargs):
+            pytest.fail("Center focus must reuse the normalized audio")
+
+        monkeypatch.setattr(analysis, "decode_mono", unexpected_decode)
+    monkeypatch.setattr(analysis, "transcribe_with_engine", transcribe)
+    analysis.analyze_media(info, ffmpeg=tools["ffmpeg"], workdir=tmp_path, inference_python="inference",
+                           options=AnalysisOptions(engine=engine, center_focus=center_focus))
+    assert len(paths) == 1
+    assert not paths[0].parent.exists()
+
+
 def test_basic_polyphony_filters_range_without_monophonic_refinement(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
     from noteflow.notes import NoteEvent
-    from noteflow.options import AnalysisOptions
 
     info = media.MediaInfo(tmp_path / "mix.wav", 0, "pcm_s16le", "wav")
     notes = (NoteEvent("a", 0, 1, 60, .85, 80), NoteEvent("b", 0, .5, 67, .85, 90))

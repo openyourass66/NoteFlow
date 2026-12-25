@@ -16,6 +16,7 @@ PIANO_MODEL_REL = "piano/note_F1=0.9677_pedal_F1=0.9186.pth"
 SOME_MODEL_REL = "some/some_0918_3spk_fixmel.onnx"
 YOURMT3_MODEL_REL = "mt3/yourmt3/mc13_256_g4_all_v7_mt3f_sqr_rms_moe_wf4_n8k2_silu_rope_rp_b36_nops/last.ckpt"
 ENGINE_LABELS = {"auto": "自动", "piano": "钢琴专用", "vocal": "歌声专用", "multi": "多乐器", "basic": "轻量通用"}
+ENGINE_SAMPLE_RATES = {"piano": 16000, "vocal": 44100, "multi": 16000}
 MODEL_PATHS = {"piano": PIANO_MODEL_REL, "vocal": SOME_MODEL_REL, "multi": YOURMT3_MODEL_REL}
 
 
@@ -132,8 +133,10 @@ def transcribe_with_engine(engine, source_path, duration_s, python, options, can
         except NoteFlowError as exc:
             if exc.code == "TOOL_NOT_FOUND":
                 raise
-            raise NoteFlowError("INFERENCE_FAILED", "transcribe",
-                                f"{ENGINE_LABELS[engine]}模型识别失败，请检查推理环境和模型权重。") from exc
+            message = f"{ENGINE_LABELS[engine]}模型识别失败，请检查推理环境和模型权重。"
+            if exc.detail:
+                message += f"（{exc.detail}）"
+            raise NoteFlowError("INFERENCE_FAILED", "transcribe", message, detail=exc.detail) from exc
         try:
             notes = parse_engine_notes(json.loads(output_json.read_text(encoding="utf-8")), engine, duration_s)
         except (OSError, ValueError, OverflowError) as exc:

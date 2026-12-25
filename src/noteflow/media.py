@@ -130,6 +130,26 @@ def _decode_pcm(info: MediaInfo, target: Path, ffmpeg: str, cancel: Event | None
     ), cancel)
 
 
+def decode_mono(info: MediaInfo, target: Path, ffmpeg: str, cancel: Event | None = None, *,
+                sample_rate: int = SAMPLE_RATE) -> Path:
+    _decode_pcm(info, target, ffmpeg, cancel, channels=1, sample_rate=sample_rate)
+    try:
+        with wave.open(str(target), "rb") as wav:
+            if (wav.getnchannels(), wav.getsampwidth(), wav.getframerate()) != (1, 2, sample_rate):
+                raise ValueError("Unexpected PCM format")
+            frames = wav.getnframes()
+            duration = frames / wav.getframerate()
+            _check_duration(duration, "decode")
+            if duration == 0:
+                raise ValueError("Empty audio stream")
+            wav.setpos(frames - 1)
+            if len(wav.readframes(1)) != 2:
+                raise ValueError("Truncated PCM data")
+    except (OSError, EOFError, ValueError, wave.Error) as exc:
+        raise NoteFlowError("DECODE_FAILED", "decode", "解码结果不是完整的 PCM 音频。") from exc
+    return target
+
+
 def decode_original(info: MediaInfo, target: Path, ffmpeg: str, cancel: Event | None, *,
                     sample_rate: int = 48000) -> Path:
     _decode_pcm(info, target, ffmpeg, cancel, channels=2, sample_rate=sample_rate)
