@@ -80,7 +80,7 @@ def edit_tools(parent: QWidget, settings: QSettings, tools: Tools) -> Tools:
     edits = {}
     for name, label in (("ffmpeg", "FFmpeg"), ("ffprobe", "ffprobe"),
                         ("fluidsynth", "FluidSynth"), ("soundfont", "SoundFont（SF2）"),
-                        ("demucs_python", "分离环境 Python"), ("pitch_python", "音高复核 Python（可选）")):
+                        ("demucs_python", "分离环境 Python"), ("pitch_python", "GPU 推理环境 Python")):
         edit = QLineEdit(getattr(tools, name))
         edit.setMinimumHeight(36)
         edit.setAccessibleName(label)

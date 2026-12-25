@@ -107,6 +107,7 @@ def _notes(items, duration):
                 or not 0 <= note.start_s < note.end_s <= duration + 0.001
                 or type(note.midi) is not int or not 0 <= note.midi <= 127
                 or type(note.velocity) is not int or not 1 <= note.velocity <= 127
+                or (note.program is not None and (type(note.program) is not int or not 0 <= note.program <= 127))
                 or (note.strength is not None and not 0 <= note.strength <= 1)):
             raise ValueError("Invalid note")
         ids.add(note.id)
@@ -183,7 +184,8 @@ def load_project(path: Path, directory: Path, cancel: Event | None = None) -> Pr
                                           options=options, uncertain=uncertain)
                 if data["edited_notes"] is not None:
                     edited = _notes(data["edited_notes"], duration)
-                score = build_score(analysis.notes if edited is None else edited, ScoreSettings(**data["settings"]))
+                score = build_score(analysis.notes if edited is None else edited,
+                                    ScoreSettings(**data["settings"]), polyphonic=options.mode == "polyphonic")
             elif data["settings"] is not None or data["edited_notes"] is not None:
                 raise ValueError("Score without analysis")
             instrument = data["instrument"]

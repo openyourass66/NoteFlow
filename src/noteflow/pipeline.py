@@ -1,13 +1,13 @@
-"""Choose analysis input from explicit intent, never from polyphony alone."""
+"""Choose analysis input from explicit intent or melodic stem evidence."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .analysis import AnalysisResult, analyze_media
 from .errors import NoteFlowError
 from .media import MediaInfo, native_track_index
 from .options import AnalysisOptions
-from .separation import STEM_LABELS, Stems, separate
+from .separation import STEM_LABELS, Stems, select_best_track, separate
 
 
 @dataclass(frozen=True, slots=True)
@@ -19,8 +19,24 @@ class PipelineResult:
 def run_pipeline(media, options: AnalysisOptions, *, ffmpeg="ffmpeg", demucs_python="",
                  pitch_python="", stems: Stems | None = None, destination: Path | None = None,
                  native_tracks: tuple[MediaInfo, ...] = (),
-                 workdir=None, cancel=None, progress=None) -> PipelineResult:
+                 workdir=None, cancel=None, progress=None, inference_python: str = "") -> PipelineResult:
+    inf_py = inference_python or pitch_python or demucs_python
     track = options.track
+    if options.source == "auto" and options.engine in ("piano", "multi"):
+        track = "original"
+        if options.track != track:
+            options = replace(options, source=track)
+    elif options.source == "auto" and options.target == "instrument":
+        if stems is None and demucs_python and destination is not None:
+            if progress:
+                progress("正在分离人声与伴奏…")
+            stems = separate(media, destination, python=demucs_python, ffmpeg=ffmpeg,
+                             cancel=cancel, full=True)
+        if stems is not None:
+            track = select_best_track(stems)
+            if track != "original":
+                options = replace(options, source=track,
+                                  target="vocal" if track == "vocals" else options.target)
     native_index = native_track_index(track)
     source = None
     if native_index is not None:
@@ -40,6 +56,7 @@ def run_pipeline(media, options: AnalysisOptions, *, ffmpeg="ffmpeg", demucs_pyt
             raise NoteFlowError("TRACK_UNAVAILABLE", "transcribe", "所选分轨不可用，请重新识别分轨。")
     analysis = analyze_media(media, ffmpeg=ffmpeg, find_beats=True, workdir=workdir,
                              cancel=cancel, progress=progress, vocals=source, verify_pitch=True,
-                             melody_only=True, options=options, pitch_python=pitch_python,
+                             melody_only=options.mode == "melody", options=options, pitch_python=pitch_python,
+                             inference_python=inf_py,
                              accompaniment_stems=stems if track == "accompaniment" else None)
     return PipelineResult(analysis, stems)

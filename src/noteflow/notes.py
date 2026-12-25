@@ -9,3 +9,4 @@ class NoteEvent:
     midi: int
     strength: float | None
     velocity: int
+    program: int | None = None

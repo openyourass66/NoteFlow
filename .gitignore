@@ -8,6 +8,7 @@ __pycache__/
 
 # 本地工具与构建产物
 /.tools/
+/.mt3_checkpoints/
 /.poc-output/
 /build/
 /dist/

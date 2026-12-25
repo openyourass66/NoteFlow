@@ -393,9 +393,7 @@ def test_desktop_generates_calibrates_and_exports(app, window, tmp_path, monkeyp
     write_wave(source, 10, melody())
     window.open_source(source)
     wait_for(app, lambda: window._thread is None)
-    assert not window.generate_button.isEnabled()
-    select_track(window, "original")
-    assert window.generate_button.isEnabled()
+    assert window.generate_button.isEnabled() and window.score is None
     window.generate_button.click()
     wait_for(app, lambda: window._thread is None)
     assert window.score is not None, window.status.text()
@@ -457,7 +455,6 @@ def test_original_is_available_before_generation_without_soundfont(app, window, 
     window.open_source(source)
     wait_for(app, lambda: window._thread is None)
     assert window.original_button.isEnabled()
-    assert not window.play_button.isEnabled()
     window.original_button.click()
     wait_for(app, lambda: window._thread is None)
     assert window._playing == "原曲", window.status.text()
@@ -507,7 +504,8 @@ def test_desktop_can_preview_stems_and_transcribe_only_vocals(app, window, tmp_p
     window.open_source(source)
     wait_for(app, lambda: window._thread is None)
     assert window.stems is not None, window.status.text()
-    assert not window.generate_button.isEnabled() and not window.preview_track_button.isEnabled()
+    assert window.score is None and window.tune_drawer.isVisible()
+    assert window.generate_button.isEnabled() and window.preview_track_button.isEnabled()
     stems = window.stems
     for track in stems.tracks():
         select_track(window, track)
@@ -555,11 +553,11 @@ def test_desktop_can_preview_stems_and_transcribe_only_vocals(app, window, tmp_p
     restored = window.stems
     window.open_source(source)
     wait_for(app, lambda: window._thread is None)
-    assert not window.preview_track_button.isEnabled() and not restored.vocals.exists()
+    assert window.stems is not None and not restored.vocals.exists()
 
 
 @pytest.mark.parametrize("mode", ["original", "bass", "no_demucs", "failed", "cancelled"])
-def test_transcription_waits_for_track_selection(app, window, tmp_path, monkeypatch, mode):
+def test_transcription_auto_generates_and_supports_manual_override(app, window, tmp_path, monkeypatch, mode):
     source = tmp_path / "mixed.wav"
     write_wave(source, 3, [(0, 2.5, 40)])
     window.tools = replace(window.tools, demucs_python="" if mode == "no_demucs" else "test-python")
@@ -591,14 +589,26 @@ def test_transcription_waits_for_track_selection(app, window, tmp_path, monkeypa
         assert not window.generate_button.isEnabled()
         window.cancel_button.click()
     wait_for(app, lambda: window._thread is None)
-    assert window.analysis_input.currentData() is None and not window.generate_button.isEnabled()
-    assert analyzed == []
-    if mode in {"failed", "no_demucs", "cancelled"}:
-        assert window._stem_workspace is None and window.separate_button.isEnabled()
     if mode == "cancelled":
+        assert window.analysis_input.currentData() is None and not window.generate_button.isEnabled()
+        assert analyzed == []
+        assert window._stem_workspace is None and window.separate_button.isEnabled()
         window.separate_button.click()
         wait_for(app, lambda: window._thread is None)
         assert len(separated) == 2 and window.stems is not None
+        assert window.tune_drawer.isVisible() and window.score is None
+    else:
+        assert analyzed == []
+        assert window.score is None
+        if mode == "failed":
+            assert window._stem_workspace is None and window.separate_button.isEnabled()
+        elif mode == "no_demucs":
+            assert window._stem_workspace is None and window.separate_button.isEnabled()
+            assert window.tune_drawer.isVisible() and window.analysis_input.currentData() == "original"
+        else:
+            assert window.stems is not None and window.tune_drawer.isVisible()
+            assert window.generate_button.text() == "生成简谱"
+    analyzed.clear()
     selected = "bass" if mode == "bass" else "original"
     select_track(window, selected)
     window.generate_button.click()
@@ -628,7 +638,8 @@ def test_native_tracks_are_selected_and_preserved_in_portable_projects(app, wind
     window.open_source(source)
     wait_for(app, lambda: window._thread is None)
     assert len(window.native_tracks) == 1 and window.stems is None
-    assert not window.separate_button.isVisible() and not window.generate_button.isEnabled()
+    assert not window.separate_button.isVisible() and window.generate_button.isEnabled()
+    assert window.score is None and window.tune_drawer.isVisible()
     select_track(window, "native-2")
     auditioned = []
 
@@ -675,7 +686,6 @@ def test_desktop_cancellation_and_source_changes_discard_late_results(app, windo
     monkeypatch.setattr(pipeline, "analyze_media", slow_analyze)
     window.open_source(sources[0])
     wait_for(app, lambda: window._thread is None)
-    select_track(window, "original")
     window.generate_button.click()
     wait_for(app, lambda: len(entered) == 1)
     window.cancel_button.click()
@@ -686,10 +696,9 @@ def test_desktop_cancellation_and_source_changes_discard_late_results(app, windo
     wait_for(app, lambda: len(entered) == 2)
     window.open_source(sources[1])
     window.open_source(sources[2])
-    wait_for(app, lambda: window._thread is None)
+    wait_for(app, lambda: window._thread is None and window.media is not None and window.media.path == sources[2].resolve())
     assert window.score is None and window.media.path == sources[2].resolve()
 
-    select_track(window, "original")
     window.generate_button.click()
     wait_for(app, lambda: len(entered) == 3)
     workspace = window.workdir
@@ -780,9 +789,14 @@ def test_ux_batch_edit_playhead_uncertain_and_calibration_visibility(app, window
     media = MediaInfo(tmp_path / "ux.wav", 0, "pcm_s16le", "wav", 10.0)
     window._imported((media,))
     window._sync_controls()
-    assert "选择音轨" in window.score_view._empty_message
-    select_track(window, "original")
-    assert "点击上方「生成简谱」" in window.score_view._empty_message
+    assert window.tune_drawer.isVisible()
+    assert "微调" in window.score_view._empty_message
+    window.tune_toggle.setChecked(False)
+    assert not window.tune_drawer.isVisible()
+    window.tune_toggle.setChecked(True)
+    assert window.tune_drawer.isVisible()
+    window.tune_toggle.setChecked(False)
+    assert not window.tune_drawer.isVisible()
 
     notes = (
         NoteEvent("n1", 0.0, 0.45, 60, 0.9, 80),
@@ -887,3 +901,72 @@ def test_ux_batch_edit_playhead_uncertain_and_calibration_visibility(app, window
     # Close project returns cleanly to the start page.
     window.close_project()
     assert window.start_page.isVisible() and window.media is None
+
+
+def test_desktop_polyphonic_mode_engine_selection_and_project_roundtrip(app, window, tmp_path, monkeypatch):
+    from noteflow.options import AnalysisOptions
+    from noteflow.score import ScoreSettings, build_score
+
+    source = tmp_path / "chord.wav"
+    write_wave(source, 2, [(0, 1, 60)])
+    media = MediaInfo(source, 0, "pcm_s16le", "wav", 2.0)
+    chords = (
+        NoteEvent("c1", 0.0, 1.0, 60, 0.9, 90, 0),
+        NoteEvent("c2", 0.0, 1.0, 64, 0.9, 88, 0),
+        NoteEvent("c3", 0.0, 1.0, 67, 0.9, 86, 48),
+    )
+    captured = {}
+
+    def fake_pipeline(media_arg, options, **kwargs):
+        captured["options"] = options
+        captured["inference_python"] = kwargs.get("inference_python")
+        analysis = AnalysisResult(media_arg, 2.0, chords, BeatEstimate(120, 0, True), options=options)
+        return pipeline.PipelineResult(analysis, None)
+
+    monkeypatch.setattr(desktop, "run_pipeline", fake_pipeline)
+    window._imported((media,))
+    select_track(window, "original")
+    window.output_mode.setCurrentIndex(window.output_mode.findData("polyphonic"))
+    window.engine_picker.setCurrentIndex(window.engine_picker.findData("piano"))
+    window._sync_controls()
+    assert "钢琴专用" in window.source_pill.text()
+    assert "复调" in window.source_pill.text()
+
+    window.generate()
+    wait_for(app, lambda: window._thread is None and window.score is not None)
+    assert captured["options"] == AnalysisOptions("instrument", 21, 108, "original", mode="polyphonic", engine="piano")
+    assert window.score.polyphonic is True
+    assert len(window.score.playback_notes) == 3
+    assert window.note_table.rowCount() == 3
+    assert "弦乐合奏" in window.note_table.item(0, 3).text() or "钢琴" in window.note_table.item(0, 3).text()
+    assert window._preserve_programs() is True
+
+    # Polyphonic mode allows overlapping note edits and adding stacked chord notes.
+    window.note_table.item(1, 0).setText("0.000")
+    window.note_table.item(1, 1).setText("1.200")
+    assert window.status.property("level") != "error"
+    assert len(window.score.playback_notes) == 3
+    assert window.score.playback_notes[1].end_s == pytest.approx(1.2)
+    window._select_note(window.score.playback_notes[0].id)
+    window.add_note()
+    assert len(window.score.playback_notes) == 4
+    window.undo()
+    assert len(window.score.playback_notes) == 3
+
+    # Save and reopen preserves polyphonic mode, engine, and note programs.
+    project_file = tmp_path / "poly.noteflow"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a, **kw: (str(project_file), ""))
+    window.save_project()
+    wait_for(app, lambda: window._thread is None and project_file.is_file())
+    window.close_project()
+    assert window.output_mode.currentData() == "melody"
+    assert window.engine_picker.currentData() == "auto"
+
+    window._open_project(project_file)
+    wait_for(app, lambda: window._thread is None and window.score is not None)
+    assert window.output_mode.currentData() == "polyphonic"
+    assert window.engine_picker.currentData() == "piano"
+    assert window.score.polyphonic is True
+    assert len(window.score.playback_notes) == 3
+    assert any(n.program == 48 for n in window.score.playback_notes)
+    assert window.pitch_range.currentData() == (36, 96)

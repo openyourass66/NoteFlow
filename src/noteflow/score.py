@@ -71,6 +71,12 @@ class Score:
     measures: tuple[tuple[JianpuToken, ...], ...]
     revision: int
     melody: tuple[NoteEvent, ...]
+    polyphonic: bool = False
+    performance: tuple[NoteEvent, ...] = ()
+
+    @property
+    def playback_notes(self) -> tuple[NoteEvent, ...]:
+        return self.performance if self.polyphonic and self.performance else self.melody
 
 
 def _strength(note: NoteEvent) -> float:
@@ -177,10 +183,13 @@ def _measures(grid: BeatGrid, tonic: int) -> tuple[tuple[JianpuToken, ...], ...]
     return tuple(tuple(measure) for measure in measures)
 
 
-def build_score(notes: tuple[NoteEvent, ...], settings: ScoreSettings, revision: int = 0) -> Score:
+def build_score(
+    notes: tuple[NoteEvent, ...], settings: ScoreSettings, revision: int = 0, *, polyphonic: bool = False,
+) -> Score:
     melody = monophonic(notes)
-    grid = _quantize(melody, settings, len(notes) - len(melody))
-    return Score(settings, grid, _measures(grid, settings.tonic_pc), revision, melody)
+    performance = tuple(sorted(notes, key=lambda n: (n.start_s, -n.midi))) if polyphonic else ()
+    grid = _quantize(melody, settings, 0 if polyphonic else len(notes) - len(melody))
+    return Score(settings, grid, _measures(grid, settings.tonic_pc), revision, melody, polyphonic, performance)
 
 
 def rekey(score: Score, tonic: int, revision: int) -> Score:

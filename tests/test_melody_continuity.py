@@ -7,11 +7,18 @@ from noteflow.process import Cancelled
 from threading import Event
 
 
-def decode(frames, onsets=None, rms=None, **kwargs):
+def decode(frames, onsets=None, rms=None, *, isolated=True, **kwargs):
     return melody_events(frames, np.zeros_like(frames) if onsets is None else onsets,
                          np.full(len(frames), 0.2) if rms is None else rms,
                          np.arange(len(frames) + 1) * 0.01, 48,
-                         isolated=True, cancel=None, **kwargs)
+                         isolated=isolated, cancel=None, **kwargs)
+
+
+def phrase_frames(segments):
+    frames = np.full((max(end for _, end, _ in segments), 25), .02)
+    for start, end, pitch in segments:
+        frames[start:end, pitch - 48] = .90
+    return frames
 
 
 def test_short_confidence_hole_is_joined_but_actual_silence_is_preserved():
@@ -69,6 +76,92 @@ def test_short_strongly_attacked_note_and_real_octave_leap_survive():
     onsets[40, 14] = .95
     onsets[46, 26] = .95
     assert [p for _, _, p, _ in decode(frames, onsets)] == [60, 62, 74]
+
+
+def test_weak_reattack_requires_local_energy_recovery():
+    frames = np.full((100, 25), .03)
+    frames[:, 12] = .8
+    onsets = np.zeros_like(frames)
+    onsets[[30, 60], 12] = .25
+    attacks = np.zeros(100)
+    attacks[[30, 60]] = .55
+    pitch_attacks = np.zeros_like(frames)
+    pitch_attacks[[30, 60], 12] = .58
+    rms = np.full(100, .2)
+    rms[26:30] = .08
+    events = decode(frames, onsets, rms, attacks=attacks, pitch_attacks=pitch_attacks)
+    assert [(s, e, p) for s, e, p, _ in events] == [(0, .3, 60), (.3, 1, 60)]
+
+
+def test_weak_short_note_survives_with_pitch_specific_attack():
+    frames = np.full((100, 25), .03)
+    frames[:45, 12] = .8
+    frames[45:49, 14] = .95
+    frames[49:, 12] = .8
+    onsets = np.zeros_like(frames)
+    onsets[45, 14] = .30
+    pitch_attacks = np.zeros_like(frames)
+    pitch_attacks[45, 14] = .6
+    assert [p for _, _, p, _ in decode(frames, onsets, pitch_attacks=pitch_attacks)] == [60, 62, 60]
+    assert 62 not in [p for _, _, p, _ in decode(frames, onsets)]
+
+
+def test_vocal_reattacks_leave_at_least_75ms_between_boundaries():
+    frames = phrase_frames([(0, 30, 60)])
+    onsets = np.zeros_like(frames)
+    onsets[[5, 14, 19, 25], 12] = [.90, .95, .90, .90]
+    vocal = decode(frames, onsets)
+    instrumental = decode(frames, onsets, isolated=False)
+
+    assert [(s, e) for s, e, _, _ in vocal] == [(0, .14), (.14, .30)]
+    assert len(instrumental) == 5
+
+
+def test_vocal_slides_extend_the_main_note_but_do_not_bridge_a_longer_rest():
+    frames = phrase_frames([(0, 8, 58), (10, 40, 60), (40, 48, 59), (52, 60, 58)])
+
+    vocal = decode(frames)
+    instrumental = decode(frames, isolated=False)
+
+    assert [(s, e, p) for s, e, p, _ in vocal] == [(0, .48, 60), (.52, .60, 58)]
+    assert [p for _, _, p, _ in instrumental] == [58, 60, 59, 58]
+
+
+@pytest.mark.parametrize("attacked", [False, True])
+def test_vocal_vibrato_absorbs_a_short_neighbor_only_without_a_strong_attack(attacked):
+    frames = phrase_frames([(0, 20, 60), (20, 26, 61), (26, 50, 60)])
+    onsets = np.zeros_like(frames)
+    if attacked:
+        onsets[20, 13] = .9
+
+    events = decode(frames, onsets)
+
+    if attacked:
+        assert [p for _, _, p, _ in events] == [60, 61, 60]
+    else:
+        assert [(s, e, p) for s, e, p, _ in events] == [(0, .50, 60)]
+
+
+def test_vocal_scale_cleanup_requires_duration_coverage_and_preserves_chromatic_notes():
+    c_major = (60, 62, 64, 65, 67, 69, 71)
+    anchors = [(30 * i, 30 * i + 25, pitch) for i, pitch in enumerate(c_major)]
+    chromatic = [(210, 219, 61), (219, 250, 62), (260, 290, 66)]
+    frames = phrase_frames(anchors + chromatic)
+
+    assert [(s, e, p) for s, e, p, _ in decode(frames)[-2:]] == [
+        (2.10, 2.50, 62), (2.60, 2.90, 66),
+    ]
+    assert [p for _, _, p, _ in decode(frames, isolated=False)[-3:]] == [61, 62, 66]
+
+    local_change = phrase_frames(anchors + chromatic + [(300, 330, 61)])
+    assert [p for _, _, p, _ in decode(local_change)[-4:]] == [61, 62, 66, 61]
+
+    other_classes = [(300 + 30 * i, 325 + 30 * i, pitch)
+                     for i, pitch in enumerate((61, 63, 66, 68, 70))]
+    low_coverage = phrase_frames(other_classes + [
+        (s + 500, e + 500, p) for s, e, p in anchors + chromatic
+    ])
+    assert [p for _, _, p, _ in decode(low_coverage)[-3:]] == [61, 62, 66]
 
 
 def test_requested_range_cannot_fall_back_to_unwanted_polyphony():

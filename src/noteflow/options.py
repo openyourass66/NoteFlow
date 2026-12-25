@@ -5,6 +5,9 @@ from dataclasses import dataclass
 from .media import native_track_index
 from .separation import STEM_LABELS
 
+MODES = ("melody", "polyphonic")
+ENGINES = ("auto", "piano", "vocal", "multi", "basic")
+
 
 @dataclass(frozen=True, slots=True)
 class AnalysisOptions:
@@ -14,6 +17,8 @@ class AnalysisOptions:
     source: str = "auto"
     lead_mode: str = "auto"
     center_focus: bool = False
+    mode: str = "melody"
+    engine: str = "auto"
 
     def __post_init__(self):
         if self.target not in ("instrument", "vocal"):
@@ -28,6 +33,10 @@ class AnalysisOptions:
             raise ValueError("请选择有效的主旋律提取策略。")
         if type(self.center_focus) is not bool:
             raise ValueError("中置主旋律开关无效。")
+        if self.mode not in MODES:
+            raise ValueError("请选择有效的输出模式。")
+        if self.engine not in ENGINES:
+            raise ValueError("请选择有效的识别引擎。")
 
     @property
     def track(self) -> str:

@@ -36,6 +36,9 @@ def test_project_preserves_performance_timing_and_reads_legacy_intent(tmp_path, 
     output.mkdir()
     project = load_project(path, output)
     assert project.analysis.options.target == "vocal"
+    assert (project.analysis.options.mode, project.analysis.options.engine) == ("melody", "auto")
+    assert project.analysis.notes[0].program is None
+    assert not project.score.polyphonic
     assert project.selected_track == ("vocals" if has_stems else "original")
     if has_stems:
         assert set(project.stems.tracks()) == {"vocals", "accompaniment"}
@@ -77,3 +80,36 @@ def test_failed_save_preserves_existing_project(tmp_path, monkeypatch):
     assert error.value.code == "SAVE_FAILED"
     assert path.read_bytes() == b"previous saved project"
     assert list(tmp_path.iterdir()) == [path]
+
+
+def test_polyphonic_project_round_trip(tmp_path, monkeypatch):
+    import wave
+
+    from noteflow import project
+    from noteflow.analysis import AnalysisResult
+    from noteflow.media import MediaInfo
+    from noteflow.notes import NoteEvent
+    from noteflow.options import AnalysisOptions
+    from noteflow.score import ScoreSettings, build_score
+
+    def decode(media, target, ffmpeg, cancel):
+        with wave.open(str(target), "wb") as wav:
+            wav.setparams((2, 2, 44100, 0, "NONE", "not compressed"))
+            wav.writeframes(bytes(44100 * 4))
+        return target
+
+    monkeypatch.setattr(project, "decode_original", decode)
+    info = MediaInfo(tmp_path / "source.wav", 0, "pcm_s16le", "wav")
+    notes = (NoteEvent("a", 0, .5, 60, .85, 80, 0), NoteEvent("b", 0, .6, 67, .85, 90, 40))
+    options = AnalysisOptions(mode="polyphonic", engine="multi")
+    result = AnalysisResult(info, 1, notes, options=options)
+    score = build_score(notes, ScoreSettings(), polyphonic=True)
+    path = tmp_path / "polyphonic.noteflow"
+    project.save_project(project.Project("chord", info, result, score, None, edited_notes=notes), path, "ffmpeg")
+    output = tmp_path / "opened"
+    output.mkdir()
+    restored = load_project(path, output)
+    assert restored.analysis.options == options
+    assert restored.analysis.notes == restored.edited_notes == notes
+    assert restored.score.polyphonic
+    assert restored.score.playback_notes == (notes[1], notes[0])

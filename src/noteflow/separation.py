@@ -34,6 +34,68 @@ class Stems:
         return {name: path for name in STEM_LABELS if (path := getattr(self, name)) is not None}
 
 
+def _track_evidence(path: Path) -> tuple[float, float]:
+    import numpy as np
+
+    try:
+        with wave.open(str(path), "rb") as stream:
+            count, rate, channels = stream.getnframes(), stream.getframerate(), stream.getnchannels()
+            if stream.getsampwidth() != 2 or not count or not rate:
+                return 0.0, 0.0
+            size = min(count, max(1, round(rate * .08)))
+            starts = np.linspace(0, count - size, min(720, max(1, count // size)), dtype=int)
+            window = np.hanning(size)
+            frequencies = np.fft.rfftfreq(size, 1 / rate)
+            band = (frequencies >= 40) & (frequencies <= 3000)
+            if not band.any():
+                return 0.0, 0.0
+            energies, clarity, pitches = [], [], []
+            for start in starts:
+                stream.setpos(int(start))
+                pcm = np.frombuffer(stream.readframes(size), dtype="<i2")
+                if len(pcm) != size * channels:
+                    return 0.0, 0.0
+                pcm = pcm.reshape(size, channels).astype(float) / 32768
+                pcm -= pcm.mean(axis=0)
+                levels = np.mean(pcm ** 2, axis=0)
+                energy = float(levels.mean())
+                energies.append(energy)
+                if energy < 1e-6:
+                    continue
+                power = np.abs(np.fft.rfft(pcm[:, levels.argmax()] * window)) ** 2
+                peak = int(np.argmax(np.where(band, power, 0)))
+                concentration = power[max(0, peak - 1):peak + 2].sum() / max(power.sum(), 1e-12)
+                clarity.append(float(concentration))
+                pitches.append(69 + 12 * np.log2(frequencies[peak] / 440))
+    except (OSError, EOFError, ValueError, wave.Error):
+        return 0.0, 0.0
+    if not clarity:
+        return 0.0, 0.0
+    motion = min(1.0, float(np.ptp(np.quantile(pitches, (.15, .85)))) / 5)
+    return float(np.mean(energies)), float(np.median(clarity)) * (.55 + .45 * motion)
+
+
+def select_best_track(stems: Stems) -> str:
+    """Rank usable melodic stems by energy share and pitched salience."""
+    evidence = {}
+    for name in ("vocals", "piano", "guitar", "other", "bass"):
+        path = getattr(stems, name)
+        if path is not None:
+            energy, salience = _track_evidence(path)
+            if energy >= 1e-6 and salience >= .12:
+                evidence[name] = energy, salience
+    if not evidence:
+        return "original"
+    total = sum(energy for energy, _ in evidence.values())
+    scores = {name: (energy / total) ** .35 * salience
+              for name, (energy, salience) in evidence.items()}
+    if "vocals" in scores and evidence["vocals"][0] / total >= .55:
+        if scores["vocals"] >= max(scores.values()) * .9:
+            return "vocals"
+    instruments = {name: score for name, score in scores.items() if name != "vocals"}
+    return max(instruments, key=instruments.get) if instruments else "original"
+
+
 def separate(media: MediaInfo, destination: Path, *, python: str, ffmpeg: str = "ffmpeg",
              cancel: Event | None = None, device: str = "auto", full: bool = False,
              model: str = MODEL) -> Stems:

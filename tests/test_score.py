@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 import mido
 import pytest
 
@@ -49,19 +51,23 @@ def test_melody_keeps_connected_attacks_over_a_stronger_sustained_bass():
 
 
 def test_melody_preview_keeps_original_note_times_with_a_pickup(tmp_path):
-    score = build_score((note(1, 0.13, 0.42, 60), note(2, 0.49, 0.68, 64)),
+    score = build_score((replace(note(1, 0.13, 0.42, 60), velocity=46),
+                         replace(note(2, 0.49, 0.68, 64), velocity=109)),
                         ScoreSettings(bpm=100, first_beat_s=0.35))
     assert score.grid.shift_ticks == BAR
     path = tmp_path / "preview.mid"
     write_midi(score, 0, path)
-    elapsed, times, pitches = 0, [], []
+    elapsed, times, pitches, velocities = 0, [], [], []
     for message in mido.MidiFile(path):
         elapsed += message.time
         if message.type in {"note_on", "note_off"}:
             times.append(elapsed)
             pitches.append(message.note)
+        if message.type == "note_on":
+            velocities.append(message.velocity)
     assert times == pytest.approx([0.13, 0.42, 0.49, 0.68], abs=0.001)
     assert pitches == [60, 60, 64, 64]
+    assert velocities == [46, 109]
 
 
 def test_notation_calibration_does_not_move_default_playback(tmp_path):
@@ -113,3 +119,63 @@ def test_midi_export_matches_score_and_can_replace_only_with_permission(tmp_path
     export_score(score, 40, midi_path, midi=True, overwrite=True)
     assert mido.MidiFile(midi_path).tracks[0][3].program == 40
     assert set(tmp_path.iterdir()) == {midi_path, txt_path}
+
+
+def test_polyphonic_score_keeps_performance_and_projects_readable_jianpu():
+    lower = note(1, 0, 1, 60)
+    upper = note(2, 0, .5, 64)
+    next_note = note(3, .5, 1, 67)
+    score = build_score((next_note, lower, upper), ScoreSettings(), polyphonic=True)
+    assert score.playback_notes == score.performance == (upper, lower, next_note)
+    assert score.melody == (upper, next_note)
+    assert score.grid.overlap_drops == 0
+    assert all(a.start_tick + a.duration_tick <= b.start_tick for a, b in zip(score.grid.notes, score.grid.notes[1:]))
+    assert rekey(score, 2, 1).playback_notes is score.performance
+
+
+def test_polyphonic_midi_preserves_programs_and_clips_retrigger(tmp_path):
+    notes = tuple(replace(note(index, 0, 1, 60 + index), program=index) for index in range(10))
+    notes += (replace(note(10, .5, 1.5, 60), program=0), note(11, 0, 1, 60))
+    score = build_score(notes, ScoreSettings(), polyphonic=True)
+    path = tmp_path / "polyphonic.mid"
+    export_score(score, 42, path, midi=True, overwrite=False, preserve_programs=True)
+    track = mido.MidiFile(path).tracks[0]
+    channels = {msg.program: msg.channel for msg in track if msg.type == "program_change"}
+    assert list(channels.values()) == [*range(9), 10, 11]
+    assert set(channels) == {*range(10), 42}
+    tick, piano, fallback = 0, [], []
+    for message in track:
+        tick += message.time
+        if message.type in ("note_on", "note_off") and message.note == 60:
+            (piano if message.channel == channels[0] else fallback).append((tick, message.type))
+    assert piano == [(0, "note_on"), (480, "note_off"), (480, "note_on"), (1440, "note_off")]
+    assert fallback == [(0, "note_on"), (960, "note_off")]
+
+
+def test_polyphonic_preview_uses_gm_soundfont_with_multiple_programs(tmp_path, monkeypatch):
+    import wave
+    from threading import Event
+
+    from noteflow import synthesis
+
+    notes = (replace(note(1, 0, .5, 60), program=0), note(2, 0, .5, 67))
+    score = build_score(notes, ScoreSettings(), polyphonic=True)
+    soundfont = tmp_path / "gm.sf2"
+    target = tmp_path / "preview.wav"
+
+    def presets(path):
+        assert path == soundfont
+        return frozenset({0})
+
+    def run_tool(command, stage, timeout, args, cancel):
+        assert args[-2] == str(soundfont)
+        track = mido.MidiFile(args[-1]).tracks[0]
+        assert {msg.program for msg in track if msg.type == "program_change"} == {0, synthesis.GUZHENG_PROGRAM}
+        with wave.open(str(target), "wb") as wav:
+            wav.setparams((2, 2, 44100, 0, "NONE", "not compressed"))
+            wav.writeframes(b"\x01\x00\x01\x00")
+
+    monkeypatch.setattr(synthesis, "soundfont_programs", presets)
+    monkeypatch.setattr(synthesis, "run_tool", run_tool)
+    assert synthesis.render_preview(score, synthesis.GUZHENG_PROGRAM, soundfont, target, "fluidsynth",
+                                    Event(), preserve_programs=True) == target

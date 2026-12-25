@@ -7,6 +7,20 @@ from noteflow.transcription import _convert_events, refine_octaves
 from poc.fixtures import write_wave
 
 
+def test_velocity_tracks_acoustic_rms_independently_of_model_strength():
+    from noteflow.media import SAMPLE_RATE
+    from noteflow.transcription import _calibrate_velocity
+
+    t = np.arange(SAMPLE_RATE) / SAMPLE_RATE
+    tone = np.sin(2 * np.pi * 440 * t)
+    samples = tone * np.where(t < .5, .06, .36)
+    notes = _convert_events([(0, .5, 69, .90), (.5, 1, 69, .50)], 1)
+    quiet, loud = _calibrate_velocity(notes, samples)
+    assert 36 <= quiet.velocity < loud.velocity <= 118
+    assert loud.velocity - quiet.velocity >= 20
+    assert [quiet.strength, loud.strength] == [.90, .50]
+
+
 def test_conversion_clips_notes_and_keeps_overlaps_for_score_building():
     events = [
         (1.0, 2.5, 64, None, []),
@@ -48,6 +62,48 @@ def test_frame_decoder_splits_reattack_and_preserves_a_real_rest_and_leap():
     ]
 
 
+@pytest.mark.parametrize(("offset", "expected"), [
+    (.35, .35), (-.35, -.35), (.05, 0), (.49, 0),
+])
+def test_tuning_offset_requires_a_clear_fractional_semitone(offset, expected):
+    from noteflow.transcription import _tuning_offset
+
+    midi = 60 + np.arange(60) % 12 + offset + np.tile([-.02, .02], 30)
+    assert _tuning_offset(midi, np.ones(60)) == pytest.approx(expected)
+    midi[::2] -= .35
+    assert _tuning_offset(midi, np.ones(60)) == 0
+    assert _tuning_offset(midi, np.full(60, .5)) == 0
+
+
+@pytest.mark.parametrize("neural", [False, True])
+@pytest.mark.parametrize("offset", [-.40, 0, .40])
+def test_isolated_tuning_fuses_aligned_pitch_evidence(tmp_path, monkeypatch, neural, offset):
+    from noteflow import pitch, transcription
+
+    path = tmp_path / "lead.wav"
+    write_wave(path, 1, [(0, 1, 69 + offset)])
+    frames = np.full((82, 88), .02)
+    target = 69 - 21
+    neighbor = target + (1 if offset >= 0 else -1)
+    frames[:, target] = .63 if offset else .88
+    frames[:, neighbor] = .88 if offset else .63
+    candidates = _convert_events([(0, 1, 69, .85)], 1)
+    monkeypatch.setattr(transcription, "_predict", lambda *a, **kw: (
+        {"note": frames, "onset": np.zeros_like(frames)}, candidates,
+    ))
+    if neural:
+        frequency = 440 * 2 ** (offset / 12)
+        monkeypatch.setattr(pitch, "estimate_pitch", lambda *a: (
+            np.array([0, 1]), np.full(2, frequency), np.full(2, .99), "cpu",
+        ))
+    audio = AudioAsset(path, 1, True)
+    notes, _ = transcription.transcribe_melody(audio, isolated=True, pitch_python="fixture" if neural else "")
+    mixed, _ = transcription.transcribe_melody(audio, pitch_python="fixture" if neural else "")
+
+    assert [note.midi for note in notes] == [69]
+    assert [note.midi for note in mixed] == [neighbor + 21 if offset else 69]
+
+
 def test_confident_bass_f0_cannot_pull_the_contextual_lead_down_an_octave(tmp_path, monkeypatch):
     from noteflow import transcription, pitch
     from noteflow.notes import NoteEvent
@@ -65,6 +121,29 @@ def test_confident_bass_f0_cannot_pull_the_contextual_lead_down_an_octave(tmp_pa
     notes, overlap = transcription.transcribe_melody(AudioAsset(path, 2, True), pitch_python="fixture")
     assert overlap == .5
     assert {note.midi for note in notes} == {72}
+
+
+@pytest.mark.parametrize("backend", ["torchcrepe", "pyin"])
+def test_mixed_octave_correction_requires_stable_acoustic_fundamental(tmp_path, monkeypatch, backend):
+    from noteflow import pitch, transcription
+
+    path = tmp_path / "octave-alias.wav"
+    write_wave(path, 1.5, [(0, 1.4, 69)])
+    frames = np.full((120, 88), .02)
+    frames[:, 57 - 21] = .85
+    candidates = _convert_events([(0, 1.4, 57, .85), (0, 1.4, 62, .45)], 1.5)
+    monkeypatch.setattr(transcription, "_predict", lambda *a, **kw: (
+        {"note": frames, "onset": np.zeros_like(frames)}, candidates,
+    ))
+    if backend == "torchcrepe":
+        monkeypatch.setattr(pitch, "estimate_pitch", lambda *a: (
+            np.array([0, 1.5]), np.full(2, 440), np.full(2, .99), "cpu",
+        ))
+    notes, overlap = transcription.transcribe_melody(
+        AudioAsset(path, 1.5, True), pitch_python="fixture" if backend == "torchcrepe" else "",
+    )
+    assert overlap == .5
+    assert [note.midi for note in notes] == [69]
 
 
 @pytest.mark.parametrize("has_lead", [True, False])

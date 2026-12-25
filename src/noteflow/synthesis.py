@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 from threading import Event
 
 from .errors import NoteFlowError
-from .export import GUZHENG_PROGRAM, write_midi
+from .export import GUZHENG_PROGRAM, note_programs, write_midi
 from .process import check_cancelled, run_tool
 from .score import Score
 
@@ -46,24 +46,28 @@ def soundfont_programs(path: Path) -> frozenset[int]:
 
 def render_preview(
     score: Score, program: int, soundfont: Path, target: Path, fluidsynth: str,
-    cancel: Event, *, original_timing: bool = True,
+    cancel: Event, *, original_timing: bool = True, preserve_programs: bool = False,
 ) -> Path:
     check_cancelled(cancel)
-    if program == GUZHENG_PROGRAM:
+    programs = set(note_programs(score, program, original_timing=original_timing,
+                                 preserve_programs=preserve_programs).values()) or {program}
+    use_guzheng = programs == {GUZHENG_PROGRAM}
+    if use_guzheng:
         soundfont = GUZHENG_SOUNDFONT
     try:
-        available = program in soundfont_programs(soundfont)
+        presets = soundfont_programs(soundfont)
+        available = bool(presets) if len(programs) > 1 else programs <= presets
     except (OSError, ValueError, struct.error):
         available = False
     if not available:
-        if program == GUZHENG_PROGRAM:
+        if use_guzheng:
             raise NoteFlowError("SYNTH_FAILED", "render", "无法读取内置古筝音源，请检查程序目录是否完整。")
         raise NoteFlowError("SYNTH_FAILED", "render", "音源缺失或没有此乐器预设，请在工具设置中选择 GM SoundFont。")
 
     try:
         with TemporaryDirectory(prefix="midi-", dir=target.parent) as directory:
             midi_path = Path(directory) / "preview.mid"
-            write_midi(score, program, midi_path, original_timing=original_timing)
+            write_midi(score, program, midi_path, original_timing=original_timing, preserve_programs=preserve_programs)
             run_tool(fluidsynth, "render", 180, (
                 "-ni", "-r", "44100", "-T", "wav", "-F", str(target), str(soundfont), str(midi_path),
             ), cancel)

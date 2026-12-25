@@ -26,6 +26,7 @@ from .pipeline import run_pipeline
 from .desktop_settings import Tools, edit_tools, load_tools
 from .desktop_theme import COLORS, repolish
 from .desktop_ui import build_interface, set_transport_paused
+from .engines import ENGINE_LABELS
 from .errors import NoteFlowError
 from .export import AUTO_INSTRUMENT, GUZHENG_PROGRAM, PROGRAM_NAMES, PROGRAMS, export_score
 from .instruments import choose_program
@@ -34,7 +35,7 @@ from .process import Cancelled, check_cancelled
 from .project import Project, load_project, save_project
 from .notes import NoteEvent
 from .score import Score, ScoreSettings, build_score, rekey
-from .separation import MODEL_6S, STEM_LABELS, Stems, separate
+from .separation import MODEL_6S, STEM_LABELS, Stems, select_best_track, separate
 from .synthesis import render_preview
 from .review import STATUS_TEXT
 from .review_edit import apply_manual, load_report
@@ -123,6 +124,7 @@ class MainWindow(QMainWindow):
         self._revision = 0
         self._thread = self._worker = self._cancel = self._callback = None
         self._pending_source = None
+        self._auto_generate_after_split = False
         self._closing = False
         self._preview_path = self._player = self._playing = None
         self._auto_program = None
@@ -152,8 +154,20 @@ class MainWindow(QMainWindow):
     def _sync_calibration_visibility(self):
         self.calibration_bar.setVisible(self.calibration_toggle.isChecked() and self.tabs.currentIndex() == 0)
 
+    def _score_notes(self, score: Score | None = None) -> tuple[NoteEvent, ...]:
+        target = self.score if score is None else score
+        return target.playback_notes if target else ()
+
+    def _preserve_programs(self, score: Score | None = None) -> bool:
+        target = self.score if score is None else score
+        return bool(
+            target and target.polyphonic
+            and self.instrument.currentText() == AUTO_INSTRUMENT
+            and any(note.program is not None for note in target.playback_notes)
+        )
+
     def _can_play_score(self):
-        if not (self.score and self.score.melody):
+        if not self._score_notes():
             return False
         return bool(self.tools.soundfont) or PROGRAMS.get(self.instrument.currentText()) == GUZHENG_PROGRAM
 
@@ -186,7 +200,28 @@ class MainWindow(QMainWindow):
         selected = self.analysis_input.currentData()
         self.analysis_input.setProperty("prompt", media_ready and selected is None)
         repolish(self.analysis_input)
-        self.score_view.set_media_available(has_media, track_selected=selected is not None)
+        self.score_view.set_media_available(has_media, track_selected=selected is not None, busy=busy)
+        if has_media and selected is not None:
+            pill = self.analysis_input.currentText()
+            mode = self.output_mode.currentData()
+            engine = self.engine_picker.currentData()
+            tags = []
+            if engine and engine != "auto":
+                tags.append(ENGINE_LABELS.get(engine, engine))
+            if mode == "polyphonic":
+                tags.append("复调")
+            if tags:
+                pill += " · " + " / ".join(tags)
+            self.source_pill.setText(pill)
+            self.source_pill.show()
+        else:
+            self.source_pill.hide()
+        self.source_pill.setEnabled(media_ready)
+        self.tune_toggle.setEnabled(has_media)
+        self.generate_button.setText("重新生成简谱" if ready else "生成简谱")
+        self.generate_button.setToolTip(
+            "按所选音轨重新识别主旋律 · Ctrl+G" if ready else "按所选音轨识别主旋律 · Ctrl+G"
+        )
         self.generate_button.setEnabled(media_ready and selected is not None)
         self.preview_track_button.setEnabled(media_ready and selected is not None)
         self.open_project_button.setEnabled(not self._closing)
@@ -194,6 +229,8 @@ class MainWindow(QMainWindow):
         self.save_as_action.setEnabled(media_ready)
         self.close_project_action.setEnabled(media_ready)
         self.analysis_input.setEnabled(media_ready)
+        self.output_mode.setEnabled(media_ready)
+        self.engine_picker.setEnabled(media_ready)
         self.pitch_range.setEnabled(media_ready)
         self.recent_menu.menuAction().setEnabled(not self._closing)
         self.note_table.setEnabled(ready and not busy)
@@ -230,7 +267,7 @@ class MainWindow(QMainWindow):
         self.playing_badge.setVisible(custom_playing)
         if custom_playing:
             self.playing_badge.setText(f"试听：{self._playing}")
-        if ready and not self.score.melody:
+        if ready and not self._score_notes():
             self.play_button.setEnabled(False)
         self.progress.setVisible(busy)
         self._sync_calibration_visibility()
@@ -294,13 +331,21 @@ class MainWindow(QMainWindow):
             self.open_source(path)
             return
         if (cancelled and not (keep_cancelled and value is not None)) or isinstance(error, Cancelled):
+            self._auto_generate_after_split = False
             self._remove_preview()
-            self._status("分轨已取消，可选原曲或重试。" if callback == self._tracks_ready
+            self._status("分轨已取消，可在「微调」中选原曲或重试。" if callback == self._tracks_ready
                          else "任务已取消，可以重试。", level="warning")
         elif error:
+            auto_fallback = self._auto_generate_after_split and callback == self._tracks_ready
+            self._auto_generate_after_split = False
             self._remove_preview()
             LOG.warning("%s %s", error.stage, error.code)
-            self._status(f"{error} 可选原曲或重试。" if callback == self._tracks_ready else str(error), level="error")
+            if auto_fallback:
+                self._select_track("original")
+                self._status(f"{error} 已自动改用原曲生成简谱…", level="warning")
+                self.generate()
+                return
+            self._status(f"{error} 可在「微调」中选原曲或重试。" if callback == self._tracks_ready else str(error), level="error")
         else:
             callback(value)
         self._sync_controls()
@@ -498,14 +543,25 @@ class MainWindow(QMainWindow):
             self._remember_dir("media", chosen)
             self.open_source(chosen)
 
+    def _set_drop_highlight(self, active: bool):
+        if hasattr(self, "drop_zone") and self.drop_zone.property("dragging") != active:
+            self.drop_zone.setProperty("dragging", active)
+            repolish(self.drop_zone)
+
     def dragEnterEvent(self, event):
         urls = event.mimeData().urls()
         if len(urls) == 1 and urls[0].isLocalFile() and not self._closing:
             path = Path(urls[0].toLocalFile())
             if path.is_file() and path.suffix.lower() in (*MEDIA_SUFFIXES, ".noteflow"):
+                self._set_drop_highlight(True)
                 event.acceptProposedAction()
 
+    def dragLeaveEvent(self, event):
+        self._set_drop_highlight(False)
+        super().dragLeaveEvent(event)
+
     def dropEvent(self, event):
+        self._set_drop_highlight(False)
         urls = event.mimeData().urls()
         if len(urls) == 1 and urls[0].isLocalFile() and not self._closing:
             event.acceptProposedAction()
@@ -526,9 +582,20 @@ class MainWindow(QMainWindow):
             return
         self._stop_player()
         ffprobe = self.tools.ffprobe
-        self._start("正在检查音轨…", lambda cancel, _: probe_tracks(source, ffprobe, cancel=cancel), self._imported)
+        self._start(
+            "正在读取音频…",
+            lambda cancel, _: probe_tracks(source, ffprobe, cancel=cancel),
+            lambda tracks: self._imported(tracks, auto_generate=False),
+        )
 
-    def _imported(self, tracks):
+    def _select_track(self, track_key: str):
+        index = self.analysis_input.findData(track_key)
+        if index >= 0:
+            self.analysis_input.blockSignals(True)
+            self.analysis_input.setCurrentIndex(index)
+            self.analysis_input.blockSignals(False)
+
+    def _imported(self, tracks, *, auto_generate=False):
         self._clear_session()
         self.media, *native_tracks = tracks
         self.native_tracks = tuple(native_tracks)
@@ -537,11 +604,23 @@ class MainWindow(QMainWindow):
         self._show_media(self.media.duration_s)
         self._refresh_tracks()
         if self.native_tracks:
-            self._status(f"发现 {len(tracks)} 条音轨，选择后可试听或生成简谱。")
+            self._select_track("original")
+            if auto_generate:
+                self._status(f"发现 {len(tracks)} 条音轨，正在自动为音轨 1 生成简谱…")
+                self.generate()
+            else:
+                self.tune_toggle.setChecked(True)
+                self._status(f"发现 {len(tracks)} 条音轨，请在右侧选择音轨并点击「生成简谱」。")
         elif self.tools.demucs_python:
-            self.separate_tracks()
+            self.separate_tracks(auto_generate=auto_generate)
         else:
-            self._status("可选择原曲。识别分轨需要在工具设置中配置 Demucs。")
+            self._select_track("original")
+            if auto_generate:
+                self._status("正在自动识别主旋律并生成简谱…")
+                self.generate()
+            else:
+                self.tune_toggle.setChecked(True)
+                self._status("已导入原曲，请在右侧确认音轨后点击「生成简谱」。")
 
     def _refresh_tracks(self, selected=None):
         picker = self.analysis_input
@@ -585,22 +664,34 @@ class MainWindow(QMainWindow):
             return
         media, tools, workdir, existing_stems = self.media, self.tools, self.workdir, self.stems
         native_tracks = self.native_tracks
+        mode = self.output_mode.currentData() or "melody"
+        engine = self.engine_picker.currentData() or "auto"
         minimum, maximum = self.pitch_range.currentData()
         if selected == "bass" and minimum == 36:
             minimum = 21
-        vocal = selected == "vocals" or (selected == "original" and self.analysis is not None
-                                        and self._analysis_vocals and self._review_stem() is None)
-        options = AnalysisOptions("vocal" if vocal else "instrument", minimum, maximum, selected)
+        if engine == "piano" and (minimum, maximum) == (36, 96):
+            minimum, maximum = 21, 108
+        if engine == "vocal":
+            vocal = True
+        elif engine in ("piano", "multi"):
+            vocal = False
+        else:
+            vocal = selected == "vocals" or (selected == "original" and self.analysis is not None
+                                             and self._analysis_vocals and self._review_stem() is None)
+        options = AnalysisOptions("vocal" if vocal else "instrument", minimum, maximum, selected,
+                                  mode=mode, engine=engine)
         self._revision += 1
         revision = self._revision
+        inference_python = tools.pitch_python
 
         def generate(cancel, progress):
             result = run_pipeline(media, options, ffmpeg=tools.ffmpeg, native_tracks=native_tracks,
-                                  pitch_python=tools.pitch_python, stems=existing_stems,
-                                  workdir=workdir, cancel=cancel, progress=progress)
+                                  pitch_python=tools.pitch_python, inference_python=inference_python,
+                                  stems=existing_stems, workdir=workdir, cancel=cancel, progress=progress)
             analysis = result.analysis
             progress("正在生成简谱…")
-            score = build_score(analysis.notes, ScoreSettings(analysis.beat.bpm, analysis.beat.first_beat_s), revision)
+            score = build_score(analysis.notes, ScoreSettings(analysis.beat.bpm, analysis.beat.first_beat_s),
+                                revision, polyphonic=options.mode == "polyphonic")
             notice = f"有 {len(analysis.uncertain)} 处音高证据偏弱，可在音符编辑中对照试听。" if analysis.uncertain else ""
             return GeneratedScore(analysis, score, options.target == "vocal", notice)
 
@@ -620,7 +711,7 @@ class MainWindow(QMainWindow):
         self._mark_dirty()
 
     def _publish_score(self, score, *, calibrated=True, notice="", overlap=None):
-        if self.score is None or self.score.melody != score.melody:
+        if self.score is None or self.score.playback_notes != score.playback_notes:
             self._auto_program = None
         self.score = score
         index = self.analysis_input.findData(self.analysis.options.track) if self.analysis else -1
@@ -632,12 +723,15 @@ class MainWindow(QMainWindow):
         self.bpm.setValue(score.settings.bpm)
         self.offset.setValue(score.settings.first_beat_s)
         self.key.setCurrentIndex(score.settings.tonic_pc)
-        message = f"{source}简谱，{len(score.measures)} 小节，{len(score.grid.notes)} 个音符。"
+        if score.polyphonic:
+            message = f"{source}复调，简谱 {len(score.measures)} 小节（演奏保留 {len(score.playback_notes)} 个音符）。"
+        else:
+            message = f"{source}简谱，{len(score.measures)} 小节，{len(score.grid.notes)} 个音符。"
         warn = False
         if not calibrated:
             message += "拍点证据不足，当前使用 120 BPM，请手动校准。"
             warn = True
-        if (_overlap_fraction(score) if overlap is None else overlap) > HEAVY_OVERLAP:
+        if not score.polyphonic and (_overlap_fraction(score) if overlap is None else overlap) > HEAVY_OVERLAP:
             message += "重叠音较多，可能含伴奏或和弦。"
             warn = True
         if notice:
@@ -651,13 +745,14 @@ class MainWindow(QMainWindow):
         previous = self.score
         notes = self.analysis.notes if self._edited_notes is None else self._edited_notes
         settings = ScoreSettings(self.bpm.value(), self.offset.value(), self.key.currentIndex())
+        polyphonic = previous.polyphonic
         self._revision += 1
         revision = self._revision
 
         def rebuild(_cancel, _progress):
             if (settings.bpm, settings.first_beat_s) == (previous.settings.bpm, previous.settings.first_beat_s):
                 return rekey(previous, settings.tonic_pc, revision)
-            return build_score(notes, settings, revision)
+            return build_score(notes, settings, revision, polyphonic=polyphonic)
 
         self._start("正在应用校准…", rebuild, self._calibrated)
 
@@ -674,7 +769,7 @@ class MainWindow(QMainWindow):
         self._start(f"正在准备{label}…", lambda cancel, _: decode_original(media, target, ffmpeg, cancel),
                     lambda path: self._play_rendered(path, label))
 
-    def separate_tracks(self):
+    def separate_tracks(self, _checked=False, *, auto_generate=False):
         if (self.media is None or self.native_tracks or self._thread is not None
                 or (self.stems is not None and self.stems.other is not None)):
             return
@@ -686,10 +781,12 @@ class MainWindow(QMainWindow):
             self._status("无法创建分轨工作目录，请检查缓存目录和磁盘空间。")
             return
         self._stop_player()
+        self._auto_generate_after_split = auto_generate
         media, tools = self.media, self.tools
-        label = ("正在分离 6 轨（人声、钢琴、吉他、贝斯、鼓、其他），首次运行会下载模型…"
+        suffix = "，完成后自动生成简谱…" if auto_generate else "…"
+        label = (f"正在智能分离人声与乐器（6 轨）{suffix}"
                  if tools.demucs_model == MODEL_6S
-                 else "正在识别人声、贝斯、鼓和其他乐器，首次运行会下载模型…")
+                 else f"正在智能分离人声与伴奏{suffix}")
         self._start(label,
                     lambda cancel, _: separate(media, destination, python=tools.demucs_python,
                                                ffmpeg=tools.ffmpeg, cancel=cancel, full=True,
@@ -705,12 +802,23 @@ class MainWindow(QMainWindow):
         return Path(self._stem_workspace.name) / f"stems-{uuid4().hex}"
 
     def _tracks_ready(self, stems):
+        auto_generate = self._auto_generate_after_split
+        self._auto_generate_after_split = False
         if self.stems is not None:
             stems = replace(stems, vocals=self.stems.vocals, accompaniment=self.stems.accompaniment)
         self.stems = stems
-        self._refresh_tracks(self.analysis_input.currentData())
+        best = select_best_track(stems)
+        current = self.analysis_input.currentData()
+        chosen = best if auto_generate or current is None else current
+        self._refresh_tracks(chosen)
         self._mark_dirty()
-        self._status("分轨已就绪，选择要识别的音轨，可先试听再生成简谱。", level="success")
+        if auto_generate:
+            label = STEM_LABELS.get(chosen, "原曲")
+            self._status(f"已自动选定「{label}」作为主旋律，正在生成简谱…")
+            self.generate()
+        else:
+            self.tune_toggle.setChecked(True)
+            self._status("分轨已就绪，请先试听并选择音轨，再点击「生成简谱」。", level="success")
 
     def _clear_stems(self):
         self.stems = None
@@ -736,7 +844,8 @@ class MainWindow(QMainWindow):
 
     def _instrument_task(self):
         name = self.instrument.currentText()
-        selected = self._auto_program if name == AUTO_INSTRUMENT else (PROGRAMS[name], True)
+        preserve = self._preserve_programs(self.score)
+        selected = (0, True) if preserve else (self._auto_program if name == AUTO_INSTRUMENT else (PROGRAMS[name], True))
         score, tools, workdir = self.score, self.tools, self.workdir
         media = self.analysis.media if self.analysis is not None else self.media
         stem = self._review_stem() if self.analysis is not None else None
@@ -746,16 +855,16 @@ class MainWindow(QMainWindow):
         def resolve(cancel, progress):
             if selected is not None:
                 return selected
-            if not tools.soundfont or score is None or not score.melody:
+            if not tools.soundfont or score is None or not score.playback_notes:
                 return 0, False
             progress("正在匹配旋律音色…")
-            return choose_program(media, score.melody, Path(tools.soundfont).resolve(),
+            return choose_program(media, score.playback_notes, Path(tools.soundfont).resolve(),
                                   tools.ffmpeg, tools.fluidsynth, workdir, cancel)
 
         return resolve
 
     def _remember_auto_program(self, choice):
-        if self.instrument.currentText() == AUTO_INSTRUMENT and self.tools.soundfont:
+        if self.instrument.currentText() == AUTO_INSTRUMENT and self.tools.soundfont and not self._preserve_programs():
             self._auto_program = choice
 
     def play(self, *, original_timing=True):
@@ -766,6 +875,7 @@ class MainWindow(QMainWindow):
             self._status("请在工具设置中选择包含所需乐器的 SF2 音源。", level="warning")
             self._sync_controls()
             return
+        preserve = self._preserve_programs(self.score)
         score, resolve = self.score, self._instrument_task()
         synth, soundfont = self.tools.fluidsynth, Path(self.tools.soundfont).resolve()
         target = self.workdir / f"preview-{uuid4().hex}.wav"
@@ -774,15 +884,22 @@ class MainWindow(QMainWindow):
             choice = resolve(cancel, progress)
             progress("正在渲染演奏…")
             return render_preview(score, choice[0], soundfont, target, synth, cancel,
-                                  original_timing=original_timing), choice
+                                  original_timing=original_timing, preserve_programs=preserve), choice
 
         def play_render(value):
             path, choice = value
             self._remember_auto_program(choice)
             program, matched = choice
-            name = PROGRAM_NAMES.get(program, f"MIDI {program}")
-            if self.instrument.currentText() == AUTO_INSTRUMENT:
-                name += "（自动匹配）" if matched else "（默认音色）"
+            if preserve:
+                distinct = len({n.program for n in score.playback_notes if n.program is not None})
+                name = "多乐器（保留原音色）" if distinct > 1 else PROGRAM_NAMES.get(
+                    next((n.program for n in score.playback_notes if n.program is not None), program),
+                    f"MIDI {program}",
+                )
+            else:
+                name = PROGRAM_NAMES.get(program, f"MIDI {program}")
+                if self.instrument.currentText() == AUTO_INSTRUMENT:
+                    name += "（自动匹配）" if matched else "（默认音色）"
             self._play_rendered(path, "演奏", detail=f" · {name}")
 
         self._start("正在准备演奏…", render, play_render)
@@ -881,13 +998,15 @@ class MainWindow(QMainWindow):
         overwrite = path.exists()
         if overwrite and QMessageBox.question(self, "覆盖文件", f"覆盖 {path.name}？") != QMessageBox.StandardButton.Yes:
             return
+        preserve = self._preserve_programs(self.score)
         score, resolve = self.score, self._instrument_task()
 
         def write(cancel, progress):
             choice = resolve(cancel, progress) if midi else None
             check_cancelled(cancel)
             try:
-                export_score(score, choice[0] if choice else 0, path, midi=midi, overwrite=overwrite)
+                export_score(score, choice[0] if choice else 0, path, midi=midi, overwrite=overwrite,
+                             preserve_programs=preserve)
             except OSError as exc:
                 raise NoteFlowError("EXPORT_FAILED", "export", "导出失败，请检查写入权限或选择新的文件名。") from exc
             return choice
@@ -908,9 +1027,10 @@ class MainWindow(QMainWindow):
                 written(None)
 
     def _update_title(self):
-        title = self.project_path.stem if self.project_path else Path(self.source_name).stem
-        if title:
-            title += (" · 未保存" if self._dirty else "") + " — "
+        stem = self.project_path.stem if self.project_path else Path(self.source_name).stem
+        if hasattr(self, "doc_title"):
+            self.doc_title.setText((stem + (" · 未保存" if self._dirty else "")) if stem else "未打开文件")
+        title = (stem + (" · 未保存" if self._dirty else "") + " — ") if stem else ""
         self.setWindowTitle(title + "NoteFlow")
 
     def _mark_dirty(self):
@@ -954,11 +1074,15 @@ class MainWindow(QMainWindow):
         self._redo.clear()
         self._dirty = self._analysis_vocals = False
         self._refresh_tracks()
+        self.output_mode.setCurrentIndex(0)
+        self.engine_picker.setCurrentIndex(0)
         while self.pitch_range.count() > 3:
             self.pitch_range.removeItem(3)
         self.pitch_range.setCurrentIndex(0)
         self.source_label.hide()
         self.calibration_toggle.setChecked(False)
+        self.tune_toggle.setChecked(False)
+        self.tabs.setCurrentIndex(0)
         self.score_view.set_header("", "")
         self.score_view.set_uncertain_notes(())
         self.score_view.set_media_available(False)
@@ -1053,9 +1177,13 @@ class MainWindow(QMainWindow):
             self.instrument.blockSignals(False)
             options = project.analysis.options if project.analysis else AnalysisOptions()
             self._refresh_tracks(project.selected_track)
+            self.output_mode.setCurrentIndex(max(0, self.output_mode.findData(options.mode)))
+            self.engine_picker.setCurrentIndex(max(0, self.engine_picker.findData(options.engine)))
             pitch_range = (options.pitch_min, options.pitch_max)
             if options.track == "bass" and pitch_range in ((21, 96), (21, 72)):
                 pitch_range = (36, options.pitch_max)
+            if options.engine == "piano" and pitch_range == (21, 108):
+                pitch_range = (36, 96)
             index = next((i for i in range(self.pitch_range.count())
                           if tuple(self.pitch_range.itemData(i)) == pitch_range), -1)
             if index < 0:
@@ -1116,13 +1244,15 @@ class MainWindow(QMainWindow):
             return self.analysis.duration_s
         if self.media is not None and self.media.duration_s is not None:
             return self.media.duration_s
-        if self.score and self.score.melody:
-            return max(note.end_s for note in self.score.melody)
+        notes = self._score_notes()
+        if notes:
+            return max(note.end_s for note in notes)
         return 0.0
 
     def _refresh_editor(self):
         self.note_table.blockSignals(True)
-        notes = self.score.melody if self.score else ()
+        notes = self._score_notes()
+        polyphonic = bool(self.score and self.score.polyphonic)
         self.note_table.setRowCount(len(notes))
         names = ("C", "C♯", "D", "E♭", "E", "F", "F♯", "G", "A♭", "A", "B♭", "B")
         self._uncertain_rows = []
@@ -1133,8 +1263,12 @@ class MainWindow(QMainWindow):
             if uncertain:
                 self._uncertain_rows.append(row)
                 uncertain_ids.add(note.id)
-            values = (f"{note.start_s:.3f}", f"{note.end_s:.3f}", str(note.midi),
-                      f"{names[note.midi % 12]}{note.midi // 12 - 1}" + ("  ·  待复核" if uncertain else ""), str(note.velocity))
+            label = f"{names[note.midi % 12]}{note.midi // 12 - 1}"
+            if polyphonic and note.program is not None:
+                label += f" · {PROGRAM_NAMES.get(note.program, f'GM {note.program}')}"
+            if uncertain:
+                label += "  ·  待复核"
+            values = (f"{note.start_s:.3f}", f"{note.end_s:.3f}", str(note.midi), label, str(note.velocity))
             for column, value in enumerate(values):
                 item = QTableWidgetItem(value)
                 item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -1162,17 +1296,20 @@ class MainWindow(QMainWindow):
         self._mark_dirty()
 
     def _apply_notes(self, notes):
+        polyphonic = self.score.polyphonic
         self._record_change()
         self._revision += 1
-        self._edited_notes = tuple(sorted(notes, key=lambda n: n.start_s))
-        self._publish_score(build_score(self._edited_notes, self.score.settings, self._revision))
+        key = (lambda n: (n.start_s, -n.midi)) if polyphonic else (lambda n: n.start_s)
+        self._edited_notes = tuple(sorted(notes, key=key))
+        self._publish_score(build_score(self._edited_notes, self.score.settings, self._revision,
+                                        polyphonic=polyphonic))
         self._mark_dirty()
         self._sync_controls()
 
     def edit_note(self, row, column):
         if self.score is None or self._thread is not None or column == 3:
             return
-        notes = list(self.score.melody)
+        notes = list(self._score_notes())
         previous = notes[row]
         fields = {0: "start_s", 1: "end_s", 2: "midi", 4: "velocity"}
         duration_s = self._duration_s()
@@ -1183,13 +1320,14 @@ class MainWindow(QMainWindow):
                     or not 0 <= note.start_s < note.end_s <= duration_s
                     or not 0 <= note.midi <= 127 or not 1 <= note.velocity <= 127):
                 raise ValueError(f"输入超出范围：时间须在 0–{duration_s:.3f} 秒内且开始 < 结束，MIDI 为 0–127，力度为 1–127。")
-            conflict = next((
-                (idx + 1, other) for idx, other in enumerate(notes)
-                if other.id != note.id and min(other.end_s, note.end_s) - max(other.start_s, note.start_s) > 0.0001
-            ), None)
-            if conflict is not None:
-                c_row, other = conflict
-                raise ValueError(f"时间冲突：与第 {c_row} 行音符（{other.start_s:.3f}–{other.end_s:.3f} 秒）重叠。")
+            if not self.score.polyphonic:
+                conflict = next((
+                    (idx + 1, other) for idx, other in enumerate(notes)
+                    if other.id != note.id and min(other.end_s, note.end_s) - max(other.start_s, note.start_s) > 0.0001
+                ), None)
+                if conflict is not None:
+                    c_row, other = conflict
+                    raise ValueError(f"时间冲突：与第 {c_row} 行音符（{other.start_s:.3f}–{other.end_s:.3f} 秒）重叠。")
         except ValueError as error:
             self._refresh_editor()
             msg = str(error) or "请输入有效数字。MIDI 音高为 0–127，力度为 1–127。"
@@ -1212,7 +1350,7 @@ class MainWindow(QMainWindow):
         from PySide6.QtCore import QItemSelectionModel
         selection = self.note_table.selectionModel()
         first_row = -1
-        for row, note in enumerate(self.score.melody):
+        for row, note in enumerate(self._score_notes()):
             if note.id in targets:
                 if first_row < 0:
                     first_row = row
@@ -1240,8 +1378,9 @@ class MainWindow(QMainWindow):
 
     def _note_selected(self):
         rows = self._selected_rows()
-        if self.score and rows and 0 <= rows[0] < len(self.score.melody):
-            self.score_view.set_active_note(self.score.melody[rows[0]].id)
+        notes = self._score_notes()
+        if self.score and rows and 0 <= rows[0] < len(notes):
+            self.score_view.set_active_note(notes[rows[0]].id)
         if len(rows) > 1:
             self.selection_hint.setText(f"已选中 {len(rows)} 个音符，可批量移调或按 Delete 删除")
         else:
@@ -1256,10 +1395,10 @@ class MainWindow(QMainWindow):
         return rows[0] if rows else -1
 
     def transpose_note(self, amount):
-        rows = [r for r in self._selected_rows() if self.score and 0 <= r < len(self.score.melody)]
+        notes = list(self._score_notes())
+        rows = [r for r in self._selected_rows() if 0 <= r < len(notes)]
         if self.score is None or self._thread is not None or not rows:
             return
-        notes = list(self.score.melody)
         changed = []
         for row in rows:
             note = notes[row]
@@ -1274,10 +1413,11 @@ class MainWindow(QMainWindow):
         self._select_notes(changed)
 
     def delete_note(self):
-        rows = [r for r in self._selected_rows() if self.score and 0 <= r < len(self.score.melody)]
+        current = self._score_notes()
+        rows = [r for r in self._selected_rows() if 0 <= r < len(current)]
         if self.score and self._thread is None and rows:
             row_set = set(rows)
-            notes = [note for idx, note in enumerate(self.score.melody) if idx not in row_set]
+            notes = [note for idx, note in enumerate(current) if idx not in row_set]
             self._apply_notes(notes)
             if notes:
                 next_row = min(rows[0], len(notes) - 1)
@@ -1287,17 +1427,33 @@ class MainWindow(QMainWindow):
         if self.score is None or self._thread is not None:
             return
         duration_s = self._duration_s()
-        melody_notes = self.score.melody
+        score_notes = self._score_notes()
         anchor = 0.0
         selected_row = self._selected_row()
-        if 0 <= selected_row < len(melody_notes):
-            anchor = melody_notes[selected_row].end_s
+        if 0 <= selected_row < len(score_notes):
+            anchor = score_notes[selected_row].start_s if self.score.polyphonic else score_notes[selected_row].end_s
         elif self._playhead_ms > 0:
             anchor = self._playhead_ms / 1000.0
 
+        if self.score.polyphonic:
+            cursor = min(max(0.0, anchor), max(0.0, duration_s - 0.05)) if duration_s >= 0.05 else 0.0
+            end = min(cursor + 0.25, duration_s)
+            if end - cursor < 0.05:
+                self._status("音轨过短，无法添加新音符。", level="warning")
+                return
+            pitch = score_notes[selected_row].midi if 0 <= selected_row < len(score_notes) else 60
+            program = score_notes[selected_row].program if 0 <= selected_row < len(score_notes) else None
+            note = NoteEvent(uuid4().hex, cursor, end, pitch, 1.0, 80, program)
+            self._apply_notes((*score_notes, note))
+            self._select_note(note.id)
+            row = self._selected_row()
+            if row >= 0:
+                self.note_table.scrollToItem(self.note_table.item(row, 0))
+            return
+
         def find_gap(start_from: float):
             cursor = start_from
-            for note in melody_notes:
+            for note in score_notes:
                 if note.end_s <= cursor:
                     continue
                 if note.start_s - cursor >= 0.05:
@@ -1312,9 +1468,9 @@ class MainWindow(QMainWindow):
             self._status("音轨中没有可插入的空隙，请先调整相邻音符的时间。", level="warning")
             return
         cursor, end = gap
-        pitch = melody_notes[selected_row].midi if 0 <= selected_row < len(melody_notes) else 60
+        pitch = score_notes[selected_row].midi if 0 <= selected_row < len(score_notes) else 60
         note = NoteEvent(uuid4().hex, cursor, end, pitch, 1.0, 80)
-        self._apply_notes((*melody_notes, note))
+        self._apply_notes((*score_notes, note))
         self._select_note(note.id)
         row = self._selected_row()
         if row >= 0:
@@ -1322,9 +1478,10 @@ class MainWindow(QMainWindow):
 
     def play_from_selected_note(self):
         row = self._selected_row()
-        if self.score is None or self._thread is not None or not 0 <= row < len(self.score.melody):
+        notes = self._score_notes()
+        if self.score is None or self._thread is not None or not 0 <= row < len(notes):
             return
-        self._playhead_ms = round(self.score.melody[row].start_s * 1000)
+        self._playhead_ms = round(notes[row].start_s * 1000)
         if self._can_play_score():
             self.play()
         else:
@@ -1333,13 +1490,14 @@ class MainWindow(QMainWindow):
     def jump_next_uncertain(self):
         if not self._uncertain_rows or self.score is None:
             return
+        notes = self._score_notes()
         current = self._selected_row()
         target = next((r for r in self._uncertain_rows if r > current), self._uncertain_rows[0])
-        self._select_note(self.score.melody[target].id)
+        self._select_note(notes[target].id)
         item = self.note_table.item(target, 0)
         if item is not None:
             self.note_table.scrollToItem(item)
-        note = self.score.melody[target]
+        note = notes[target]
         self._playhead_ms = round(note.start_s * 1000)
         self._status(f"待复核音符（第 {target + 1} 行，{note.start_s:.2f}–{note.end_s:.2f} 秒），可点击「从选中起播」对照试听。",
                      level="warning")
@@ -1363,7 +1521,7 @@ class MainWindow(QMainWindow):
             self._sync_controls()
 
     def _note_times(self):
-        return {n.id: (n.start_s, n.end_s) for n in self.score.melody}
+        return {n.id: (n.start_s, n.end_s) for n in self._score_notes()}
 
     def _position_changed(self, position):
         self._playhead_ms = position
@@ -1402,7 +1560,7 @@ class MainWindow(QMainWindow):
         native = ({f"音轨 {index}": media for index, media in enumerate((self.media, *self.native_tracks), 1)}
                   if self.native_tracks else {})
         choices = [*stems, *native]
-        if self.score and self.score.melody:
+        if self._score_notes():
             choices.append("演奏")
         if not choices:
             return
@@ -1423,6 +1581,7 @@ class MainWindow(QMainWindow):
             path = Path(str(path) + ".wav")
         if path.exists() and QMessageBox.question(self, "覆盖文件", f"覆盖 {path.name}？") != QMessageBox.StandardButton.Yes:
             return
+        preserve = self._preserve_programs(self.score)
         score, tools = self.score, self.tools
         resolve = self._instrument_task() if kind == "演奏" else None
 
@@ -1436,7 +1595,7 @@ class MainWindow(QMainWindow):
                     decode_original(native[kind], target, tools.ffmpeg, cancel)
                 else:
                     render_preview(score, choice[0], Path(tools.soundfont), target, tools.fluidsynth,
-                                   cancel, original_timing=True)
+                                   cancel, original_timing=True, preserve_programs=preserve)
                 check_cancelled(cancel)
                 os.replace(target, path)
             return choice
@@ -1450,14 +1609,11 @@ class MainWindow(QMainWindow):
 
     def show_help(self):
         QMessageBox.information(self, "使用说明",
-            "1. 导入音频或视频。多轨文件会列出音轨，单轨文件可用 Demucs 自动分轨。\n"
-            "2. 先在上方选择音轨，可试听后再点击「生成简谱」。清唱或独奏可直接选原曲。\n"
-            "3. 简谱画布中橙色标记为待复核音符，支持 Ctrl+滚轮 缩放；点击音符可设定起播位置。\n"
-            "4. 在音符编辑页支持 Shift/Ctrl 多选批量移调或按 Delete 删除，也可点击「下一个待复核」和「从选中起播」。\n"
-            "5. 按 Space 开始/暂停播放；演奏保留原始节奏，切换原曲与演奏时保留当前播放进度。\n"
-            "6. Ctrl+S 保存项目。项目包含原曲、分轨和音符，可离线恢复。\n"
-            "7. 音频复核结果中可直接对照试听并应用候选，「查看详情」可定位音符或导出记录。\n\n"
-            f"媒体文件最大 1 GB，音轨最长 {MAX_SECONDS // 60} 分钟（{MAX_SECONDS} 秒）。简谱采用固定 4/4 拍和恒定速度。")
+            "1. 把音频或视频拖入窗口，软件会读取多轨或自动分离人声与伴奏；在右侧「声音来源」中可试听并选择音轨、输出模式（主旋律简谱 / 完整复调还原）和识别引擎（自动 / 钢琴专用 / 歌声专用 / 通用多乐器 / 轻量通用），再点击「生成简谱」。\n"
+            "2. 在底部播放器点击「原曲」或「演奏」即可无缝对照试听，按 Space 随时开始或暂停，点击简谱音符可定位起播。\n"
+            "3. 如需切换其他乐器声部、调整音域、校准 BPM/调号或逐音编辑，点击右上角「微调」展开侧栏即可。\n"
+            "4. 点击右上角「导出」可保存为数字简谱 TXT、MIDI 或演奏音频 WAV；Ctrl+S 可保存 .noteflow 项目。\n\n"
+            f"媒体文件最大 1 GB，音轨最长 {MAX_SECONDS // 60} 分钟（{MAX_SECONDS} 秒）。")
 
     def closeEvent(self, event):
         if self._thread is not None:
