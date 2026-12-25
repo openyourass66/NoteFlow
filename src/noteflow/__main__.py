@@ -10,7 +10,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from .media import probe
-from .options import AnalysisOptions
+from .options import ENGINES, MODES, AnalysisOptions
 from .pipeline import run_pipeline
 from .errors import NoteFlowError
 
@@ -26,10 +26,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--source", dest="input_mode", choices=("auto", "original", "separated"), default="auto")
     parser.add_argument("--pitch-min", type=int, default=36)
     parser.add_argument("--pitch-max", type=int, default=96)
+    parser.add_argument("--mode", choices=MODES, default="melody")
+    parser.add_argument("--engine", choices=ENGINES, default="auto")
     args = parser.parse_args(argv)
 
     try:
-        options = AnalysisOptions(args.target, args.pitch_min, args.pitch_max, args.input_mode)
+        options = AnalysisOptions(args.target, args.pitch_min, args.pitch_max, args.input_mode,
+                                  mode=args.mode, engine=args.engine)
         with redirect_stdout(StringIO()), TemporaryDirectory(prefix="noteflow-cli-") as folder:
             media = probe(args.source, args.ffprobe)
             result = run_pipeline(media, options, ffmpeg=args.ffmpeg, demucs_python=args.demucs_python,

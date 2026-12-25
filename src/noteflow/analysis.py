@@ -6,12 +6,15 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
 
-from .media import MediaInfo, normalize, probe
+from .engines import ENGINE_LABELS, ENGINE_SAMPLE_RATES, resolve_engine, transcribe_with_engine
+from .errors import NoteFlowError
+from .media import MediaInfo, decode_mono, normalize, probe
 from .notes import NoteEvent
 from .options import AnalysisOptions, UncertainRegion
 from .process import check_cancelled
 from .rhythm import BeatEstimate, estimate
-from .separation import separate
+from .score import monophonic
+from .separation import Stems, separate
 from .transcription import refine_octaves, transcribe, transcribe_melody
 
 
@@ -45,26 +48,56 @@ def analyze_media(
     progress: Callable[[str], None] | None = None, vocals: Path | None = None,
     verify_pitch: bool = False, melody_only: bool = False,
     options: AnalysisOptions | None = None, pitch_python: str = "",
+    accompaniment_stems: Stems | None = None, inference_python: str = "",
 ) -> AnalysisResult:
+    inf_py = inference_python or pitch_python
+    effective_options = options or AnalysisOptions()
+    polyphonic = effective_options.mode == "polyphonic"
+    resolved = resolve_engine(effective_options, inference_python=inf_py)
+    basic_melody = resolved == "basic" and melody_only and not polyphonic
     with TemporaryDirectory(prefix="noteflow-", dir=workdir) as directory:
         directory = Path(directory)
         if progress:
             progress("正在解码音轨…")
         source = MediaInfo(vocals, 0, "pcm_s16le", "wav") if vocals is not None else media
-        audio = normalize(source, directory, ffmpeg, cancel=cancel)
+        center_focus = effective_options.center_focus
+        auto_center = (melody_only and not polyphonic and resolved not in ("piano", "multi")
+                       and effective_options.lead_mode == "auto")
+        audio = normalize(source, directory, ffmpeg, cancel=cancel,
+                          center_focus=center_focus, auto_center=auto_center)
         check_cancelled(cancel)
-        if progress:
-            progress("正在识别音高…")
         candidate_overlap = None
         isolated = (options.target == "vocal") if options else vocals is not None
-        if melody_only:
+        if progress:
+            progress("正在识别音高…" if resolved == "basic" else f"正在使用{ENGINE_LABELS[resolved]}模型识别…")
+        if resolved != "basic":
+            engine_path = audio.path if center_focus else decode_mono(
+                source, directory / "engine.wav", ffmpeg, cancel, sample_rate=ENGINE_SAMPLE_RATES[resolved],
+            )
+            notes = transcribe_with_engine(resolved, engine_path, audio.duration_s, inf_py,
+                                           effective_options, cancel=cancel, progress=progress)
+            if not polyphonic and resolved in ("piano", "multi"):
+                notes = monophonic(notes)
+        elif basic_melody:
+            guides = None
+            if accompaniment_stems and accompaniment_stems.bass and accompaniment_stems.other:
+                guides = tuple(
+                    normalize(MediaInfo(path, 0, "pcm_s16le", "wav"), directory, ffmpeg,
+                              cancel=cancel, filename=f"{name}.wav")
+                    for name, path in (("bass", accompaniment_stems.bass), ("other", accompaniment_stems.other))
+                )
             notes, candidate_overlap = transcribe_melody(audio, cancel, isolated=isolated,
-                                                       options=options, pitch_python=pitch_python)
+                                                       options=options, pitch_python=pitch_python,
+                                                       accompaniment_guides=guides)
         else:
             notes = transcribe(audio)
+            if polyphonic:
+                notes = tuple(note for note in notes if effective_options.pitch_min <= note.midi <= effective_options.pitch_max)
+                if not notes:
+                    raise NoteFlowError("NO_NOTES", "transcribe", "未识别到符合音域的音符。")
         check_cancelled(cancel)
         # In a crowded mix pYIN can follow the bass instead of the lead.
-        if not pitch_python and (isolated or (verify_pitch and (candidate_overlap or 0) <= HEAVY_OVERLAP)):
+        if basic_melody and not pitch_python and (isolated or (verify_pitch and (candidate_overlap or 0) <= HEAVY_OVERLAP)):
             if progress:
                 progress("正在复核八度…")
             notes = refine_octaves(audio, notes, cancel, isolated=isolated, options=options)
@@ -78,4 +111,4 @@ def analyze_media(
         uncertain = tuple(UncertainRegion(n.start_s, n.end_s, "音高证据偏弱，请对照原声")
                           for n in notes if n.strength is not None and n.strength < 0.40)
         return AnalysisResult(media, audio.duration_s, notes, beat, candidate_overlap,
-                              options or AnalysisOptions(), uncertain)
+                              effective_options, uncertain)

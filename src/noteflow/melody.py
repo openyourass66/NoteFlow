@@ -10,11 +10,13 @@ from .options import AnalysisOptions
 from .process import check_cancelled
 
 
-def _pitch_path(frames, onsets, rest_scores, cancel):
+def _pitch_path(frames, onsets, rest_scores, cancel, *, top_voice=False):
     count, rest = frames.shape
     distance = np.abs(np.arange(rest)[:, None] - np.arange(rest))
     costs = np.zeros((rest + 1, rest + 1), dtype=np.float32)
-    costs[:rest, :rest] = 1.5 + np.minimum(0.12 * distance, 1.8)
+    leap_slope = 0.16 if top_voice else 0.12
+    leap_cap = 2.4 if top_voice else 1.8
+    costs[:rest, :rest] = (1.65 if top_voice else 1.5) + np.minimum(leap_slope * distance, leap_cap)
     costs[:rest, rest] = 1.2
     costs[rest, :rest] = 1.5
     states = np.arange(rest + 1)
@@ -45,6 +47,141 @@ def _runs(path):
     return list(zip(cuts[:-1], cuts[1:]))
 
 
+def _reattacks(onsets, rms, dt, attacks, pitch_attacks, *, vocal_times=None):
+    spacing = max(2, round(.035 / dt))
+    radius = max(spacing + 1, round(.065 / dt))
+    rms = median_filter(rms, size=3, mode="nearest")
+    valleys, _ = find_peaks(-rms)
+    peaks, _ = find_peaks(onsets, height=.14, prominence=.10)
+    acoustic = np.array([], dtype=int)
+    if pitch_attacks is not None:
+        acoustic, _ = find_peaks(pitch_attacks, height=.48, prominence=.22)
+    candidates = []
+    for index in np.union1d(peaks, acoustic):
+        if index < spacing or len(onsets) - index < spacing:
+            continue
+        first, last = max(0, index - radius), min(len(onsets), index + radius + 1)
+        nearby = slice(max(0, index - spacing), min(len(onsets), index + spacing + 1))
+        pitch_support = pitch_attacks is not None and pitch_attacks[nearby].max() >= .30
+        if pitch_attacks is not None and not pitch_support:
+            continue
+        if attacks is not None and attacks[nearby].max() < .30:
+            continue
+        preceding = np.searchsorted(valleys, index, side="right")
+        recovered = False
+        if preceding and (valley := valleys[preceding - 1]) > first:
+            before, after = rms[first:valley].max(), rms[index:last].max()
+            recovered = min(before, after) > 1e-8 and rms[valley] <= .66 * min(before, after)
+        local_floor = float(np.median(onsets[first:last]))
+        onset = onsets[index]
+        strong = onset >= max(.60, local_floor + .20)
+        weak = onset >= max(.14, local_floor + .10) and pitch_support
+        acoustic_peak = pitch_attacks is not None and pitch_attacks[index] >= .48
+        if strong or (recovered and (weak or acoustic_peak)):
+            candidates.append((strong, onset, index))
+
+    splits = []
+    blocked = np.zeros(len(onsets), dtype=bool)
+    for _, _, index in sorted(candidates, reverse=True):
+        if vocal_times is not None and min(vocal_times[index] - vocal_times[0],
+                                           vocal_times[-1] - vocal_times[index]) < .075 - 1e-9:
+            continue
+        if not blocked[index]:
+            splits.append(index)
+            if vocal_times is None:
+                blocked[index - spacing + 1:index + spacing] = True
+            else:
+                start, end = np.searchsorted(vocal_times, (
+                    vocal_times[index] - .075 + 1e-9, vocal_times[index] + .075 - 1e-9,
+                ))
+                blocked[start:end] = True
+    return np.asarray(sorted(splits), dtype=int)
+
+
+def _duration(event):
+    return event[1] - event[0]
+
+
+def _touching(left, right):
+    return right[0] - left[1] <= .025 + 1e-9
+
+
+def _absorb_neighbors(events, can_absorb):
+    events = list(events)
+    kept = []
+    for index, event in enumerate(events):
+        left = kept[-1] if kept else None
+        right = events[index + 1] if index + 1 < len(events) else None
+        into_left = left is not None and _touching(left, event) and can_absorb(event, left, True)
+        into_right = right is not None and _touching(event, right) and can_absorb(event, right, False)
+        if into_left and (not into_right or _duration(left) >= _duration(right)):
+            kept[-1] = (left[0], event[1], left[2], left[3])
+        elif into_right:
+            events[index + 1] = (event[0], right[1], right[2], right[3])
+        else:
+            kept.append(event)
+    return kept
+
+
+def _clean_vocal_events(events, strong_attacks, confirmed_attacks):
+    sustained = []
+    for event in events:
+        if len(sustained) >= 2:
+            first, middle = sustained[-2:]
+            if (first[2] == event[2] and abs(middle[2] - event[2]) == 1
+                    and _duration(middle) <= .09 + 1e-9
+                    and _touching(first, middle) and _touching(middle, event)
+                    and middle[0] not in strong_attacks and event[0] not in strong_attacks):
+                strength = ((_duration(first) * first[3] + _duration(event) * event[3])
+                            / (_duration(first) + _duration(event)))
+                sustained[-2:] = [(first[0], event[1], event[2], strength)]
+                continue
+        sustained.append(event)
+
+    def is_slide(short, main, trailing):
+        interval = short[2] - main[2]
+        return (short[0] not in strong_attacks and short[0] not in confirmed_attacks
+                and 1 <= abs(interval) <= 2
+                and (not trailing or interval < 0) and _duration(short) <= .085 + 1e-9
+                and _duration(main) + 1e-9 >= max(.14, 2.2 * _duration(short)))
+
+    events = _absorb_neighbors(sustained, is_slide)
+    if not events:
+        return events
+    durations = np.zeros(12)
+    for event in events:
+        durations[event[2] % 12] += _duration(event)
+    # Every natural minor has the same pitch classes as its relative major.
+    scales = (np.arange(12)[:, None] + (0, 2, 4, 5, 7, 9, 11)) % 12
+    coverage = durations[scales].sum(axis=1)
+    best = coverage.max()
+    if best < .82 * durations.sum():
+        return events
+
+    best_scales = [set(scale) for scale in scales[np.isclose(coverage, best, rtol=0, atol=1e-9)]]
+    in_scale = set.intersection(*best_scales)
+    out_of_scale = set(range(12)) - set.union(*best_scales)
+    chromatic_anchors = [
+        sorted((event[0], event[1]) for event in events
+               if event[2] % 12 == pitch and _duration(event) > .095 + 1e-9)
+        for pitch in range(12)
+    ]
+    anchor_starts = [[start for start, _ in anchors] for anchors in chromatic_anchors]
+
+    def is_scale_glitch(short, main, _trailing):
+        pitch = short[2] % 12
+        if (short[0] in confirmed_attacks or _duration(short) > .095 + 1e-9
+                or pitch not in out_of_scale or main[2] % 12 not in in_scale
+                or abs(short[2] - main[2]) != 1):
+            return False
+        # A nearby sustained use of this pitch class can mark a local key change.
+        index = np.searchsorted(anchor_starts[pitch], short[0])
+        return all(start - short[1] > 1 or short[0] - end > 1
+                   for start, end in chromatic_anchors[pitch][max(0, index - 1):index + 1])
+
+    return _absorb_neighbors(events, is_scale_glitch)
+
+
 def melody_events(frames, onsets, rms, times, midi_offset, *, isolated, cancel,
                   options: AnalysisOptions | None = None, attacks=None, pitch_attacks=None):
     if not len(frames):
@@ -61,7 +198,40 @@ def melody_events(frames, onsets, rms, times, midi_offset, *, isolated, cancel,
 
     # Smooth only frame-sized glitches; leave onset evidence intact.
     support = median_filter(frames, size=(3, 1), mode="nearest")
-    if not isolated and frames.shape[1] > 24:
+    mode = options.lead_mode if options is not None else "balanced"
+    top_voice = mode == "top"
+    if mode == "auto" and frames.shape[1] > 12:
+        active_bins = support >= 0.35
+        active_frames = active_bins.any(axis=1)
+        if np.any(active_frames):
+            higher_any = np.maximum.accumulate(support[:, ::-1], axis=1)[:, ::-1]
+            higher_3 = np.concatenate((higher_any[:, 3:], np.zeros((len(support), 3))), axis=1)
+            poly_frames = (active_bins & (higher_3 >= 0.35)).any(axis=1)
+            poly_ratio = float(np.count_nonzero(poly_frames)) / float(np.count_nonzero(active_frames))
+            top_pitches = (frames.shape[1] - 1) - active_bins[poly_frames, ::-1].argmax(axis=1)
+            # Only lock onto the top voice when there is a real moving upper melody (>= 2 distinct pitches),
+            # never for a static bass overtone.
+            top_voice = poly_ratio >= 0.18 and len(np.unique(top_pitches)) >= 2
+    if top_voice and frames.shape[1] > 12:
+        # Skyline top-voice preference: suppress inner harmonies and lower chords
+        # (>= 3 semitones below an active higher melody) even when louder than the lead.
+        higher_any = np.maximum.accumulate(support[:, ::-1], axis=1)[:, ::-1]
+        higher_3 = np.concatenate((higher_any[:, 3:], np.zeros((len(support), 3))), axis=1)
+        upper_strength = np.clip((higher_3 - 0.28) / 0.32, 0, 1)
+        support = support * (1.0 - 0.74 * upper_strength)
+        # Track the local register of the highest active voice (not the globally loudest bass/chord).
+        active_top = frames >= 0.34
+        has_top = active_top.any(axis=1)
+        if np.any(has_top):
+            top_bins = (frames.shape[1] - 1) - active_top[:, ::-1].argmax(axis=1).astype(float)
+            indices = np.arange(len(support))
+            top_bins = np.interp(indices, indices[has_top], top_bins[has_top])
+            window = max(3, round(3.0 / dt) | 1)
+            center = median_filter(top_bins, size=window, mode="nearest")
+            below = np.maximum(center[:, None] - np.arange(frames.shape[1])[None, :], 0)
+            above = np.maximum(np.arange(frames.shape[1])[None, :] - center[:, None], 0)
+            support *= np.maximum(0.28, np.exp(-0.18 * np.maximum(below - 5, 0) - 0.08 * np.maximum(above - 12, 0)))
+    elif not isolated and frames.shape[1] > 24:
         active = frames >= 0.30
         higher = np.maximum.accumulate(frames[:, ::-1], axis=1)[:, ::-1]
         higher = np.concatenate((higher[:, 7:], np.zeros((len(frames), 7))), axis=1)
@@ -82,7 +252,7 @@ def melody_events(frames, onsets, rms, times, midi_offset, *, isolated, cancel,
     quiet_level = max(1e-8, 0.035 * float(np.quantile(rms, 0.95)))
     quiet = np.clip(1 - rms / quiet_level, 0, 1)
     rest_scores = 0.30 + 0.60 * quiet
-    path = _pitch_path(support, onsets, rest_scores, cancel)
+    path = _pitch_path(support, onsets, rest_scores, cancel, top_voice=top_voice)
     rest = frames.shape[1]
 
     # Bridge a short confidence hole only in the SAME pitch, with acoustic
@@ -99,28 +269,41 @@ def melody_events(frames, onsets, rms, times, midi_offset, *, isolated, cancel,
             path[start:end] = pitch
 
     events = []
-    min_frames = max(2, round(0.035 / dt))
+    provisional = set()
+    strong_attacks = set()
+    confirmed_attacks = set()
     for start, end in _runs(path):
         pitch = path[start]
         if pitch == rest:
             continue
         duration = times[end] - times[start]
-        attack = float(np.max(onsets[max(0, start - 1):min(end, start + 3), pitch]))
-        if duration < 0.045 or (duration < 0.075 and attack < 0.55):
+        around_start = slice(max(0, start - 1), min(end, start + 3))
+        attack = float(onsets[around_start, pitch].max())
+        strength = float(frames[start:end, pitch].mean())
+        acoustic_attack = pitch_attacks is not None and pitch_attacks[around_start, pitch].max() >= .40
+        credible_short = strength >= .48 and (attack >= .55 or (attack >= .20 and acoustic_attack))
+        too_short = duration < .065 and not credible_short
+        if end - start < 2 or duration < .022 or (too_short and not isolated):
             continue
-        peaks, _ = find_peaks(onsets[start:end, pitch], height=0.60, prominence=0.20,
-                              distance=min_frames)
-        splits = peaks[(peaks >= min_frames) & (peaks <= end - start - min_frames)] + start
-        if attacks is not None:
-            radius = max(1, round(0.035 / dt))
-            splits = np.asarray([split for split in splits
-                                 if np.max(attacks[max(0, split - radius):split + radius + 1]) >= 0.30], dtype=int)
-        if pitch_attacks is not None:
-            radius = max(1, round(0.045 / dt))
-            splits = np.asarray([split for split in splits
-                                 if np.max(pitch_attacks[max(0, split - radius):split + radius + 1, pitch]) >= 0.30], dtype=int)
+        splits = start + _reattacks(onsets[start:end, pitch], rms[start:end], dt,
+                                   None if attacks is None else attacks[start:end],
+                                   None if pitch_attacks is None else pitch_attacks[start:end, pitch],
+                                   vocal_times=times[start:end + 1] if isolated else None)
         for first, last in zip(np.r_[start, splits], np.r_[splits, end]):
             strength = float(frames[first:last, pitch].mean())
-            events.append((float(times[first]), float(times[last]), int(pitch) + midi_offset, strength))
+            event = (float(times[first]), float(times[last]), int(pitch) + midi_offset, strength)
+            events.append(event)
+            if isolated:
+                if too_short:
+                    provisional.add(event)
+                boundary = slice(max(0, first - 1), min(last, first + 3))
+                if onsets[boundary, pitch].max() >= .60:
+                    strong_attacks.add(event[0])
+                if (onsets[boundary, pitch].max() >= .20 and pitch_attacks is not None
+                        and pitch_attacks[boundary, pitch].max() >= .40):
+                    confirmed_attacks.add(event[0])
+    if isolated:
+        events = [event for event in _clean_vocal_events(events, strong_attacks, confirmed_attacks)
+                  if event not in provisional]
     check_cancelled(cancel)
     return events
