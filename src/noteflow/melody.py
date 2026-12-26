@@ -62,8 +62,8 @@ def _reattacks(onsets, rms, dt, attacks, pitch_attacks, *, vocal_times=None):
             continue
         first, last = max(0, index - radius), min(len(onsets), index + radius + 1)
         nearby = slice(max(0, index - spacing), min(len(onsets), index + spacing + 1))
-        pitch_support = pitch_attacks is not None and pitch_attacks[nearby].max() >= .30
-        if pitch_attacks is not None and not pitch_support:
+        pa_max = float(pitch_attacks[nearby].max()) if pitch_attacks is not None else 0.0
+        if pitch_attacks is not None and pa_max < .30:
             continue
         if attacks is not None and attacks[nearby].max() < .30:
             continue
@@ -73,23 +73,37 @@ def _reattacks(onsets, rms, dt, attacks, pitch_attacks, *, vocal_times=None):
             before, after = rms[first:valley].max(), rms[index:last].max()
             recovered = min(before, after) > 1e-8 and rms[valley] <= .66 * min(before, after)
         local_floor = float(np.median(onsets[first:last]))
-        onset = onsets[index]
-        strong = onset >= max(.60, local_floor + .20)
-        weak = onset >= max(.14, local_floor + .10) and pitch_support
-        acoustic_peak = pitch_attacks is not None and pitch_attacks[index] >= .48
+        onset = float(onsets[index])
+        if pitch_attacks is not None:
+            # With per-pitch harmonic evidence, require stronger onset prominence or
+            # energy recovery so vibrato, reverb, and backing ripples do not chop sustained notes.
+            strong = (onset >= max(.78, local_floor + .30) and pa_max >= .45) or (
+                onset >= max(.65, local_floor + .25) and pa_max >= .62 and recovered
+            )
+            weak = onset >= max(.14, local_floor + .10) and pa_max >= .55
+            acoustic_peak = float(pitch_attacks[index]) >= .58
+        else:
+            strong = onset >= max(.60, local_floor + .20)
+            weak = False
+            acoustic_peak = False
         if strong or (recovered and (weak or acoustic_peak)):
             candidates.append((strong, onset, index))
 
     splits = []
     blocked = np.zeros(len(onsets), dtype=bool)
-    for _, _, index in sorted(candidates, reverse=True):
+    min_gap = max(spacing, round(.08 / dt)) if pitch_attacks is not None else spacing
+    for _, onset, index in sorted(candidates, reverse=True):
         if vocal_times is not None and min(vocal_times[index] - vocal_times[0],
                                            vocal_times[-1] - vocal_times[index]) < .075 - 1e-9:
             continue
+        if pitch_attacks is not None and vocal_times is None and onset < .82:
+            if index < min_gap or len(onsets) - index < min_gap:
+                continue
         if not blocked[index]:
             splits.append(index)
             if vocal_times is None:
-                blocked[index - spacing + 1:index + spacing] = True
+                gap = spacing if onset >= .82 else min_gap
+                blocked[max(0, index - gap + 1):index + gap] = True
             else:
                 start, end = np.searchsorted(vocal_times, (
                     vocal_times[index] - .075 + 1e-9, vocal_times[index] + .075 - 1e-9,
@@ -121,6 +135,24 @@ def _absorb_neighbors(events, can_absorb):
         else:
             kept.append(event)
     return kept
+
+
+def _clean_instrumental_vibrato(events, strong_attacks):
+    """Merge weak unattacked semitone vibrato blips sandwiched inside a sustained note."""
+    cleaned = []
+    for event in events:
+        if len(cleaned) >= 2:
+            first, middle = cleaned[-2:]
+            if (first[2] == event[2] and abs(middle[2] - event[2]) == 1
+                    and _duration(middle) <= .075 + 1e-9 and middle[3] < .65
+                    and _touching(first, middle) and _touching(middle, event)
+                    and middle[0] not in strong_attacks and event[0] not in strong_attacks):
+                strength = ((_duration(first) * first[3] + _duration(event) * event[3])
+                            / (_duration(first) + _duration(event)))
+                cleaned[-2:] = [(first[0], event[1], event[2], strength)]
+                continue
+        cleaned.append(event)
+    return cleaned
 
 
 def _clean_vocal_events(events, strong_attacks, confirmed_attacks):
@@ -293,17 +325,19 @@ def melody_events(frames, onsets, rms, times, midi_offset, *, isolated, cancel,
             strength = float(frames[first:last, pitch].mean())
             event = (float(times[first]), float(times[last]), int(pitch) + midi_offset, strength)
             events.append(event)
+            boundary = slice(max(0, first - 1), min(last, first + 3))
+            if onsets[boundary, pitch].max() >= .60:
+                strong_attacks.add(event[0])
             if isolated:
                 if too_short:
                     provisional.add(event)
-                boundary = slice(max(0, first - 1), min(last, first + 3))
-                if onsets[boundary, pitch].max() >= .60:
-                    strong_attacks.add(event[0])
                 if (onsets[boundary, pitch].max() >= .20 and pitch_attacks is not None
                         and pitch_attacks[boundary, pitch].max() >= .40):
                     confirmed_attacks.add(event[0])
     if isolated:
         events = [event for event in _clean_vocal_events(events, strong_attacks, confirmed_attacks)
                   if event not in provisional]
+    else:
+        events = _clean_instrumental_vibrato(events, strong_attacks)
     check_cancelled(cancel)
     return events

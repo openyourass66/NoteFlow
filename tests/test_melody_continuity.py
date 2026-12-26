@@ -222,3 +222,32 @@ def test_center_focus_suppresses_hard_panned_accompaniment(tmp_path):
     lead_energy = spectrum[np.argmin(np.abs(freqs - 523.25))]
     side_energy = spectrum[np.argmin(np.abs(freqs - 220.0))]
     assert lead_energy > side_energy * 2.5
+
+
+def test_moderate_onset_ripples_without_strong_harmonic_attack_do_not_chop_sustained_note():
+    frames = phrase_frames([(0, 120, 60)])
+    onsets = np.full_like(frames, 0.25)
+    onsets[[25, 55, 85], 12] = [0.68, 0.70, 0.66]
+    attacks = np.full(120, 0.70)
+    pitch_attacks = np.full_like(frames, 0.35)
+    events = decode(frames, onsets, isolated=False, attacks=attacks, pitch_attacks=pitch_attacks)
+    assert [(s, e, p) for s, e, p, _ in events] == [(0.0, 1.2, 60)]
+
+    # A genuinely sharp repeated attack with strong pitch-specific onset still splits.
+    onsets[60, 12] = 0.88
+    pitch_attacks[60, 12] = 0.65
+    events = decode(frames, onsets, isolated=False, attacks=attacks, pitch_attacks=pitch_attacks)
+    assert [(s, e, p) for s, e, p, _ in events] == [(0.0, 0.6, 60), (0.6, 1.2, 60)]
+
+
+def test_instrumental_weak_vibrato_blip_is_merged_but_strong_neighbor_survives():
+    frames = np.full((60, 25), .02)
+    frames[:20, 12] = .80
+    frames[20:27, 13] = .55  # weak 70ms semitone vibrato blip
+    frames[27:, 12] = .80
+    events = decode(frames, isolated=False)
+    assert [(s, e, p) for s, e, p, _ in events] == [(0.0, 0.6, 60)]
+
+    frames[20:27, 13] = .90  # strong intentional neighbor note
+    events = decode(frames, isolated=False)
+    assert [p for _, _, p, _ in events] == [60, 61, 60]
