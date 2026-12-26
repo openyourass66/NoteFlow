@@ -48,6 +48,48 @@ def default_model_path(engine: str) -> Path:
     return model_directories()[0] / MODEL_PATHS[engine]
 
 
+def looks_like_solo_piano(audio_path: Path) -> bool:
+    """Conservatively detect solo acoustic piano to auto-route to the piano model."""
+    import librosa
+    import numpy as np
+
+    try:
+        y, sr = librosa.load(str(audio_path), sr=22050, mono=True, duration=30.0)
+        if len(y) < sr:
+            return False
+        power = float(np.mean(y ** 2))
+        if power < 1e-7:
+            return False
+        y_harm, _ = librosa.effects.hpss(y)
+        harm_ratio = float(np.mean(y_harm ** 2)) / power
+        if harm_ratio < 0.88:
+            return False
+        flatness = float(np.median(librosa.feature.spectral_flatness(y=y)))
+        if flatness > 0.00015:
+            return False
+        centroid = float(np.median(librosa.feature.spectral_centroid(y=y, sr=sr)))
+        rolloff = float(np.median(librosa.feature.spectral_rolloff(y=y, sr=sr, roll_percent=0.85)))
+        if centroid > 1150.0 or rolloff > 2000.0:
+            return False
+        onset_env = librosa.onset.onset_strength(y=y, sr=sr)
+        positive = onset_env[onset_env > 1e-6]
+        if not len(positive):
+            return False
+        crest = float(np.quantile(positive, 0.95) / max(1e-6, float(np.median(positive))))
+        if crest < 6.5:
+            return False
+        spectrum = np.abs(librosa.stft(y, n_fft=2048)) ** 2
+        total = float(spectrum.sum())
+        if total <= 1e-12:
+            return False
+        freqs = librosa.fft_frequencies(sr=sr, n_fft=2048)
+        sub_ratio = float(spectrum[freqs < 85].sum()) / total
+        high_ratio = float(spectrum[freqs > 3500].sum()) / total
+        return sub_ratio <= 0.04 and high_ratio <= 0.008
+    except Exception:
+        return False
+
+
 def resolve_engine(options: AnalysisOptions, *, inference_python: str) -> str:
     if options.engine != "auto":
         return options.engine

@@ -723,10 +723,13 @@ class MainWindow(QMainWindow):
         self.bpm.setValue(score.settings.bpm)
         self.offset.setValue(score.settings.first_beat_s)
         self.key.setCurrentIndex(score.settings.tonic_pc)
+        engine_tag = ""
+        if self.analysis and self.analysis.engine:
+            engine_tag = f"（{ENGINE_LABELS.get(self.analysis.engine, self.analysis.engine)}）"
         if score.polyphonic:
-            message = f"{source}复调，简谱 {len(score.measures)} 小节（演奏保留 {len(score.playback_notes)} 个音符）。"
+            message = f"{source}复调{engine_tag}，简谱 {len(score.measures)} 小节（演奏保留 {len(score.playback_notes)} 个音符）。"
         else:
-            message = f"{source}简谱，{len(score.measures)} 小节，{len(score.grid.notes)} 个音符。"
+            message = f"{source}简谱{engine_tag}，{len(score.measures)} 小节，{len(score.grid.notes)} 个音符。"
         warn = False
         if not calibrated:
             message += "拍点证据不足，当前使用 120 BPM，请手动校准。"

@@ -1,12 +1,12 @@
 """Run the local transcription pipeline and own its temporary files."""
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
 
-from .engines import ENGINE_LABELS, ENGINE_SAMPLE_RATES, resolve_engine, transcribe_with_engine
+from .engines import ENGINE_LABELS, ENGINE_SAMPLE_RATES, find_model, looks_like_solo_piano, resolve_engine, transcribe_with_engine
 from .errors import NoteFlowError
 from .media import MediaInfo, decode_mono, normalize, probe
 from .notes import NoteEvent
@@ -31,6 +31,7 @@ class AnalysisResult:
     candidate_overlap: float | None = None
     options: AnalysisOptions = AnalysisOptions()
     uncertain: tuple[UncertainRegion, ...] = ()
+    engine: str = ""
 
 
 def analyze(path: Path, *, ffmpeg: str = "ffmpeg", ffprobe: str = "ffprobe",
@@ -67,6 +68,15 @@ def analyze_media(
         audio = normalize(source, directory, ffmpeg, cancel=cancel,
                           center_focus=center_focus, auto_center=auto_center)
         check_cancelled(cancel)
+        if (effective_options.engine == "auto" and inf_py
+                and effective_options.target == "instrument"
+                and effective_options.track == "original"
+                and resolved != "piano" and find_model("piano") is not None
+                and looks_like_solo_piano(audio.path)):
+            resolved = "piano"
+            basic_melody = False
+            if (effective_options.pitch_min, effective_options.pitch_max) == (36, 96):
+                effective_options = replace(effective_options, pitch_min=21, pitch_max=108)
         candidate_overlap = None
         isolated = (options.target == "vocal") if options else vocals is not None
         if progress:
@@ -114,4 +124,4 @@ def analyze_media(
         uncertain = tuple(UncertainRegion(n.start_s, n.end_s, "音高证据偏弱，请对照原声")
                           for n in notes if n.strength is not None and n.strength < 0.40)
         return AnalysisResult(media, audio.duration_s, notes, beat, candidate_overlap,
-                              effective_options, uncertain)
+                              effective_options, uncertain, resolved)

@@ -93,6 +93,20 @@ def test_empty_score_and_unreliable_beat_use_safe_defaults():
     assert (estimate.reliable, estimate.bpm, estimate.first_beat_s) == (True, 80, 0.1)
 
 
+def test_correct_double_time_halves_sparse_fast_bpm_and_preserves_dense_beats():
+    from noteflow.rhythm import BeatEstimate, correct_double_time
+
+    slow_doubled = BeatEstimate(161.5, 0.116, True)
+    halved = correct_double_time(slow_doubled, onset_rate=1.0)
+    assert (halved.reliable, halved.bpm, halved.first_beat_s) == (True, 80.8, 0.116)
+
+    fast_dense = BeatEstimate(160.0, 0.1, True)
+    assert correct_double_time(fast_dense, onset_rate=2.4) == fast_dense
+
+    normal = BeatEstimate(129.2, 0.232, True)
+    assert correct_double_time(normal, onset_rate=0.5) == normal
+
+
 def test_midi_export_matches_score_and_can_replace_only_with_permission(tmp_path):
     score = build_score((note(1, 0, 0.5, 60), note(2, 0.5, 0.75, 60), note(3, 1.75, 2.25, 67)),
                         ScoreSettings(tonic_pc=2))
