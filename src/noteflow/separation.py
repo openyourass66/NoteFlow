@@ -78,11 +78,13 @@ def _track_evidence(path: Path) -> tuple[float, float]:
 def select_best_track(stems: Stems) -> str:
     """Rank usable melodic stems by energy share and pitched salience."""
     evidence = {}
-    for name in ("vocals", "piano", "guitar", "other", "bass"):
+    all_energies = {}
+    for name in ("vocals", "piano", "guitar", "other", "bass", "drums"):
         path = getattr(stems, name)
         if path is not None:
             energy, salience = _track_evidence(path)
-            if energy >= 1e-6 and salience >= .12:
+            all_energies[name] = energy
+            if name != "drums" and energy >= 1e-6 and salience >= .12:
                 evidence[name] = energy, salience
     if not evidence:
         return "original"
@@ -93,7 +95,16 @@ def select_best_track(stems: Stems) -> str:
         if scores["vocals"] >= max(scores.values()) * .9:
             return "vocals"
     instruments = {name: score for name, score in scores.items() if name != "vocals"}
-    return max(instruments, key=instruments.get) if instruments else "original"
+    if not instruments:
+        return "original"
+    best = max(instruments, key=instruments.get)
+    # On pure instrumental/solo tracks without drums or vocals, 4-stem separation puts almost
+    # all energy into "other" while adding artifacts; prefer the untouched original audio.
+    if best == "other":
+        all_total = sum(all_energies.values())
+        if all_total > 0 and all_energies.get("other", 0.0) / all_total >= .85:
+            return "original"
+    return best
 
 
 def separate(media: MediaInfo, destination: Path, *, python: str, ffmpeg: str = "ffmpeg",

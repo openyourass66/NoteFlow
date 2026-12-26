@@ -30,6 +30,17 @@ def test_select_best_track(tmp_path, case, expected):
     assert select_best_track(stems) == expected
 
 
+def test_select_best_track_prefers_original_for_pure_instrumental_other_stem(tmp_path):
+    from noteflow.separation import Stems, select_best_track
+
+    vocals, bass, drums, other = (tmp_path / f"{name}.wav" for name in ("vocals", "bass", "drums", "other"))
+    for silent in (vocals, bass, drums):
+        write_wave(silent, 2, ())
+    write_wave(other, 2, [(0, 2, 69)])
+    stems = Stems(vocals, other, bass=bass, drums=drums, other=other)
+    assert select_best_track(stems) == "original"
+
+
 @pytest.mark.parametrize(("source", "expected"), [("auto", "piano"), ("original", "original")])
 def test_pipeline_uses_auto_stem_and_respects_explicit_original(tmp_path, monkeypatch, source, expected):
     from noteflow import pipeline
@@ -251,7 +262,7 @@ def test_pipeline_explicit_specialized_engine_uses_original(tmp_path, monkeypatc
     monkeypatch.setattr(analysis, "refine_octaves", unexpected)
     result = pipeline.run_pipeline(info, options, demucs_python="demucs", pitch_python="pitch",
                                    inference_python="inference", destination=tmp_path / "stems").analysis
-    assert result.notes == (notes if mode == "polyphonic" else notes[:1])
+    assert result.notes == (notes if mode == "polyphonic" else notes[1:])
 
 
 @pytest.mark.parametrize(("engine", "stream_index", "center_focus", "sample_rate"), [

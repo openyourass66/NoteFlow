@@ -16,6 +16,7 @@ from .rhythm import BeatEstimate, estimate
 from .score import monophonic
 from .separation import Stems, separate
 from .transcription import refine_octaves, transcribe, transcribe_melody
+from .melody import clean_vocal_notes
 
 
 HEAVY_OVERLAP = 0.3
@@ -76,8 +77,10 @@ def analyze_media(
             )
             notes = transcribe_with_engine(resolved, engine_path, audio.duration_s, inf_py,
                                            effective_options, cancel=cancel, progress=progress)
-            if not polyphonic and resolved in ("piano", "multi"):
-                notes = monophonic(notes)
+            if not polyphonic and resolved == "vocal":
+                notes = clean_vocal_notes(notes, audio.path)
+            elif not polyphonic and resolved in ("piano", "multi"):
+                notes = monophonic(notes, exclude_bass=effective_options.track != "bass")
         elif basic_melody:
             guides = None
             if accompaniment_stems and accompaniment_stems.bass and accompaniment_stems.other:

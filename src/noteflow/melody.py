@@ -341,3 +341,79 @@ def melody_events(frames, onsets, rms, times, midi_offset, *, isolated, cancel,
         events = _clean_instrumental_vibrato(events, strong_attacks)
     check_cancelled(cancel)
     return events
+
+
+def clean_vocal_notes(notes, audio_path, sample_rate: int = 22050):
+    """Merge unattacked same-pitch splits and absorb short vocal slides/glitches."""
+    if len(notes) < 2:
+        return notes
+    import librosa
+    from dataclasses import replace
+
+    hop = 256
+    try:
+        samples, _ = librosa.load(str(audio_path), sr=sample_rate, mono=True)
+    except Exception:
+        return notes
+    if not len(samples):
+        return notes
+    rms = librosa.feature.rms(y=samples, frame_length=1024, hop_length=hop)[0]
+    rms = median_filter(rms, size=3, mode="nearest")
+    flux = librosa.onset.onset_strength(y=samples, sr=sample_rate, hop_length=hop)
+    scale = max(1e-8, float(np.quantile(flux, 0.95)))
+    attacks = np.clip(flux / scale, 0, 1)
+    times = librosa.frames_to_time(np.arange(len(rms)), sr=sample_rate, hop_length=hop)
+    valleys, _ = find_peaks(-rms)
+
+    def has_reattack(boundary_s: float) -> bool:
+        idx = int(np.searchsorted(times, boundary_s))
+        lo_atk, hi_atk = max(0, idx - 3), min(len(attacks), idx + 4)
+        if lo_atk < hi_atk and float(attacks[lo_atk:hi_atk].max()) >= 0.55:
+            return True
+        lo_rms, hi_rms = max(0, idx - 6), min(len(rms), idx + 7)
+        if lo_rms < idx < hi_rms:
+            preceding = np.searchsorted(valleys, idx, side="right")
+            if preceding and (valley := valleys[preceding - 1]) > lo_rms:
+                before = float(rms[lo_rms:valley].max()) if valley > lo_rms else 0.0
+                after = float(rms[idx:hi_rms].max()) if hi_rms > idx else 0.0
+                if min(before, after) > 1e-8 and rms[valley] <= 0.55 * min(before, after):
+                    return True
+        return False
+
+    merged = [notes[0]]
+    for note in notes[1:]:
+        prev = merged[-1]
+        if (note.midi == prev.midi and note.start_s - prev.end_s <= 0.03 + 1e-9
+                and not has_reattack(note.start_s)):
+            merged[-1] = replace(prev, end_s=max(prev.end_s, note.end_s),
+                                 velocity=max(prev.velocity, note.velocity))
+        else:
+            merged.append(note)
+
+    strong_attacks = set()
+    confirmed_attacks = set()
+    raw_events = []
+    meta = {}
+    for note in merged:
+        strength = 0.85 if note.strength is None else note.strength
+        event = (note.start_s, note.end_s, note.midi, strength)
+        raw_events.append(event)
+        meta[(note.start_s, note.midi)] = note
+        idx = int(np.searchsorted(times, note.start_s))
+        lo, hi = max(0, idx - 3), min(len(attacks), idx + 4)
+        peak = float(attacks[lo:hi].max()) if lo < hi else 0.0
+        if peak >= 0.65:
+            strong_attacks.add(note.start_s)
+        if peak >= 0.45:
+            confirmed_attacks.add(note.start_s)
+
+    cleaned = _clean_vocal_events(raw_events, strong_attacks, confirmed_attacks)
+    result = []
+    for index, (start_s, end_s, midi, strength) in enumerate(cleaned):
+        base = meta.get((start_s, midi))
+        if base is not None:
+            result.append(replace(base, start_s=start_s, end_s=end_s, strength=strength))
+        else:
+            from .notes import NoteEvent
+            result.append(NoteEvent(f"v{index}", start_s, end_s, midi, strength, 80))
+    return tuple(result)

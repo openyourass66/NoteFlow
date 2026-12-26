@@ -132,7 +132,57 @@ def parse_midi_notes(midi: mido.MidiFile, duration_s: float, pitch_min: int = 21
         for (_, pitch), onsets in pending.items():
             for onset in onsets:
                 append_note(pitch, onset, final_end)
-    return sorted(notes, key=lambda note: (note["start_s"], -note["midi"]))
+    return _clean_midi_notes(notes)
+
+
+def _clean_midi_notes(notes: list[dict]) -> list[dict]:
+    """Remove cross-track duplicate stacks and collapse autoregressive repetition loops."""
+    if not notes:
+        return []
+    ordered = sorted(notes, key=lambda n: (n["start_s"], -n["midi"], -n["velocity"]))
+    deduped: list[dict] = []
+    for note in ordered:
+        duplicate = False
+        for prev in reversed(deduped):
+            if note["start_s"] - prev["start_s"] > 0.03 + 1e-9:
+                break
+            if prev["midi"] == note["midi"]:
+                same_prog = prev["program"] == note["program"]
+                near_same_end = abs(prev["end_s"] - note["end_s"]) <= 0.05 + 1e-9
+                if same_prog or (note["start_s"] - prev["start_s"] <= 0.02 + 1e-9 and near_same_end):
+                    prev["end_s"] = max(prev["end_s"], note["end_s"])
+                    prev["velocity"] = max(prev["velocity"], note["velocity"])
+                    duplicate = True
+                    break
+        if not duplicate:
+            deduped.append(note)
+
+    # Collapse rapid zero-gap same-(midi, program) repetition loops (>=3 short notes <=0.135s)
+    # produced when autoregressive decoders stall on sustained reverb/pad passages.
+    by_key: dict[tuple[int, int | None], list[dict]] = defaultdict(list)
+    for note in deduped:
+        by_key[note["midi"], note["program"]].append(note)
+
+    cleaned: list[dict] = []
+    for group in by_key.values():
+        group.sort(key=lambda n: n["start_s"])
+        i = 0
+        while i < len(group):
+            j = i + 1
+            while (j < len(group)
+                   and group[j]["start_s"] - group[j - 1]["end_s"] <= 0.025 + 1e-9
+                   and group[j - 1]["end_s"] - group[j - 1]["start_s"] <= 0.135 + 1e-9
+                   and group[j]["end_s"] - group[j]["start_s"] <= 0.135 + 1e-9):
+                j += 1
+            if j - i >= 3:
+                head = dict(group[i])
+                head["end_s"] = max(n["end_s"] for n in group[i:j])
+                head["velocity"] = max(n["velocity"] for n in group[i:j])
+                cleaned.append(head)
+            else:
+                cleaned.extend(group[i:j])
+            i = j
+    return sorted(cleaned, key=lambda n: (n["start_s"], -n["midi"]))
 
 
 def _atomic_write(path: Path, write) -> None:

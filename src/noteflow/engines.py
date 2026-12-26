@@ -55,8 +55,6 @@ def resolve_engine(options: AnalysisOptions, *, inference_python: str) -> str:
         return "basic"
     if options.track == "piano" and find_model("piano"):
         return "piano"
-    if (options.target == "vocal" or options.track == "vocals") and find_model("vocal"):
-        return "vocal"
     if options.mode == "polyphonic":
         for engine in ("multi", "piano"):
             if find_model(engine):

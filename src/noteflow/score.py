@@ -83,9 +83,14 @@ def _strength(note: NoteEvent) -> float:
     return 0.5 if note.strength is None else note.strength
 
 
-def monophonic(notes: tuple[NoteEvent, ...]) -> tuple[NoteEvent, ...]:
+def monophonic(notes: tuple[NoteEvent, ...], *, exclude_bass: bool = False) -> tuple[NoteEvent, ...]:
     """Find a continuous melody through the candidate notes."""
+    if exclude_bass:
+        non_bass = tuple(n for n in notes if n.program is None or not 32 <= n.program <= 39)
+        if non_bass:
+            notes = non_bass
     candidates = sorted(notes, key=lambda note: (note.start_s, -_strength(note), -note.end_s, note.midi))
+    has_programs = any(note.program is not None for note in candidates)
     scores = [0.0]  # Index 0 is the empty path.
     predecessors = [0]
     recent: list[tuple[float, int]] = []
@@ -99,6 +104,9 @@ def monophonic(notes: tuple[NoteEvent, ...]) -> tuple[NoteEvent, ...]:
 
         # A sustained accompaniment note should not outweigh an entire phrase.
         support = (0.5 + _strength(note)) * min(0.5, note.end_s - note.start_s)
+        if has_programs:
+            # Gentle upper-voice bias when multiple instruments overlap.
+            support *= 0.90 + 0.20 * min(1.0, max(0.0, (note.midi - 48) / 36))
         previous_best, score = best_distant, scores[best_distant] + support
         for end, previous_index in recent:
             previous = candidates[previous_index - 1]
@@ -110,7 +118,9 @@ def monophonic(notes: tuple[NoteEvent, ...]) -> tuple[NoteEvent, ...]:
             distance = min(12, abs(note.midi - previous.midi)) / 12
             proximity = 1 - max(0, gap) / continuity_s
             leap_cost = 0.55 * min(support, end - previous.start_s) * distance * proximity
-            value = scores[previous_index] + support - leap_cost + min(0, gap)
+            prog_cost = (0.12 * support * proximity
+                         if has_programs and note.program != previous.program else 0.0)
+            value = scores[previous_index] + support - leap_cost - prog_cost + min(0, gap)
             if value > score:
                 previous_best, score = previous_index, value
 

@@ -16,8 +16,9 @@ from noteflow.options import AnalysisOptions
     ({"engine": "basic", "mode": "polyphonic"}, "python", ("multi",), "basic"),
     ({"mode": "polyphonic"}, "", ("multi",), "basic"),
     ({"source": "piano", "mode": "polyphonic"}, "python", ("piano", "multi"), "piano"),
-    ({"target": "vocal", "mode": "polyphonic"}, "python", ("vocal", "multi"), "vocal"),
-    ({"source": "vocals"}, "python", ("vocal",), "vocal"),
+    ({"target": "vocal", "mode": "polyphonic"}, "python", ("vocal", "multi"), "multi"),
+    ({"source": "vocals"}, "python", ("vocal",), "basic"),
+    ({"engine": "vocal", "source": "vocals"}, "python", ("vocal",), "vocal"),
     ({"mode": "polyphonic"}, "python", ("piano", "multi"), "multi"),
     ({"mode": "polyphonic"}, "python", ("piano",), "piano"),
     ({"mode": "polyphonic"}, "python", (), "basic"),
@@ -116,6 +117,27 @@ def test_parse_midi_notes_uses_shared_tempo_and_track_local_programs():
         (0, .5, 67, 40), (0, 1, 60, 1), (1.5, 2, 65, 10),
     ]
     assert notes[1]["velocity"] == 72
+
+
+def test_parse_midi_notes_deduplicates_stacks_and_collapses_repetition_loops():
+    midi = mido.MidiFile(ticks_per_beat=480)
+    tempo = midi.add_track()
+    tempo.append(mido.MetaMessage("set_tempo", tempo=500000))  # 1 beat = 0.5s, 96 ticks = 0.1s
+    # Two tracks emitting identical stacked A4 notes + a 4-repeat 0.1s hallucination loop on A5.
+    for _ in range(2):
+        track = midi.add_track()
+        track.append(mido.Message("program_change", program=48))
+        track.append(mido.Message("note_on", note=69, velocity=90))
+        track.append(mido.Message("note_off", note=69, time=480))
+    loop = midi.add_track()
+    loop.append(mido.Message("program_change", program=48))
+    for _ in range(4):
+        loop.append(mido.Message("note_on", note=81, velocity=100))
+        loop.append(mido.Message("note_off", note=81, time=96))
+    notes = parse_midi_notes(midi, 2)
+    assert [(round(n["start_s"], 2), round(n["end_s"], 2), n["midi"]) for n in notes] == [
+        (0.0, 0.4, 81), (0.0, 0.5, 69),
+    ]
 
 
 def test_transcribe_with_engine_requires_an_interpreter(tmp_path):

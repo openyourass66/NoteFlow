@@ -215,14 +215,24 @@ def transcribe_melody(
         if offset:
             fundamentals = midi - offset, confidence
     if fundamentals is not None:
+        from scipy.ndimage import median_filter
+
         midi, confidence = fundamentals
         if isolated and pitch_python:
             midi = midi - _tuning_offset(midi, confidence)
+        if pitch_python and len(midi) >= 5:
+            midi = median_filter(midi, size=5, mode="nearest")
         bins = np.arange(frames.shape[1]) + MIDI_OFFSET
         evidence = np.exp(-0.5 * ((midi[:, None] - bins) / 0.45) ** 2)
         # Agreement strengthens a candidate, disagreement leaves the AMT
         # evidence available. F0 alone cannot select a voice in a mixture.
-        weight = np.clip((confidence - 0.35) / 0.45, 0, 1)[:, None]
+        if pitch_python:
+            quiet_level = max(1e-8, 0.035 * float(np.quantile(aligned_rms, 0.95)))
+            quiet_gate = np.clip((aligned_rms / quiet_level - 0.8) / 1.2, 0, 1)
+            amt_gate = np.clip((frames.max(axis=1) - 0.12) / 0.18, 0, 1)
+            weight = (np.clip((confidence - 0.55) / 0.35, 0, 1) * quiet_gate * amt_gate)[:, None]
+        else:
+            weight = np.clip((confidence - 0.35) / 0.45, 0, 1)[:, None]
         if mixed:
             # On a mixture, a confident bass F0 is still the wrong target.
             # Compare with the contextual lead, not the loudest individual
