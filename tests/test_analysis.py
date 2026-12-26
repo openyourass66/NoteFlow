@@ -2,6 +2,7 @@ import json
 import shutil
 import subprocess
 import wave
+from types import SimpleNamespace
 from threading import Event
 
 import pytest
@@ -12,6 +13,28 @@ from noteflow.errors import NoteFlowError
 from noteflow.options import AnalysisOptions
 from noteflow.score import ScoreSettings, build_score
 from poc.fixtures import melody, write_wave
+
+
+@pytest.mark.parametrize("source", ["other", "accompaniment"])
+def test_auto_routes_piano_from_other_tracks_and_expands_pitch_range(tmp_path, monkeypatch, source):
+    info = media.MediaInfo(tmp_path / "mix.wav", 0, "pcm_s16le", "wav")
+    piano_model = tmp_path / "piano.pth"
+    monkeypatch.setattr(analysis, "find_model", lambda engine: piano_model if engine == "piano" else None)
+    monkeypatch.setattr(analysis, "looks_like_solo_piano", lambda path: True)
+    monkeypatch.setattr(analysis, "normalize", lambda *args, **kwargs: SimpleNamespace(
+        path=tmp_path / "normalized.wav", duration_s=1))
+    monkeypatch.setattr(analysis, "decode_mono", lambda *args, **kwargs: tmp_path / "engine.wav")
+    captured = {}
+
+    def transcribe(engine, path, duration_s, inference_python, options, **kwargs):
+        captured.update(engine=engine, options=options)
+        return ()
+
+    monkeypatch.setattr(analysis, "transcribe_with_engine", transcribe)
+    result = analysis.analyze_media(info, options=AnalysisOptions(source=source), inference_python="python")
+
+    assert result.engine == captured["engine"] == "piano"
+    assert (captured["options"].pitch_min, captured["options"].pitch_max) == (21, 108)
 
 
 @pytest.mark.parametrize(("case", "expected"), [

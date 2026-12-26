@@ -62,21 +62,21 @@ def looks_like_solo_piano(audio_path: Path) -> bool:
             return False
         y_harm, _ = librosa.effects.hpss(y)
         harm_ratio = float(np.mean(y_harm ** 2)) / power
-        if harm_ratio < 0.88:
+        if harm_ratio < 0.85:
             return False
         flatness = float(np.median(librosa.feature.spectral_flatness(y=y)))
-        if flatness > 0.00015:
+        if flatness > 0.0004:
             return False
         centroid = float(np.median(librosa.feature.spectral_centroid(y=y, sr=sr)))
         rolloff = float(np.median(librosa.feature.spectral_rolloff(y=y, sr=sr, roll_percent=0.85)))
-        if centroid > 1150.0 or rolloff > 2000.0:
+        if centroid > 1300.0 or rolloff > 2400.0:
             return False
         onset_env = librosa.onset.onset_strength(y=y, sr=sr)
         positive = onset_env[onset_env > 1e-6]
         if not len(positive):
             return False
         crest = float(np.quantile(positive, 0.95) / max(1e-6, float(np.median(positive))))
-        if crest < 6.5:
+        if crest < 5.0:
             return False
         spectrum = np.abs(librosa.stft(y, n_fft=2048)) ** 2
         total = float(spectrum.sum())
@@ -85,7 +85,7 @@ def looks_like_solo_piano(audio_path: Path) -> bool:
         freqs = librosa.fft_frequencies(sr=sr, n_fft=2048)
         sub_ratio = float(spectrum[freqs < 85].sum()) / total
         high_ratio = float(spectrum[freqs > 3500].sum()) / total
-        return sub_ratio <= 0.04 and high_ratio <= 0.008
+        return sub_ratio <= 0.05 and high_ratio <= 0.015
     except Exception:
         return False
 

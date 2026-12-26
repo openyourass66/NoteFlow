@@ -362,7 +362,7 @@ def _tune_drawer(w):
 
     # Section 1: Track & re-transcription
     track_card, track_box = _drawer_section("选声音 & 生成简谱")
-    track_hint = QLabel("不懂乐理也没关系：先选一条想扒的声音（可点试听），其余保持「自动」，直接点「生成简谱」即可。")
+    track_hint = QLabel("最适合纯钢琴、人声/清唱与清晰单乐器独奏。先选一条想扒的声音（可点试听），其余保持「自动」即可；复杂多乐器混音仅供参考。")
     track_hint.setObjectName("caption")
     track_hint.setWordWrap(True)
     track_box.addWidget(track_hint)
@@ -385,6 +385,7 @@ def _tune_drawer(w):
     w.output_mode.addItem("保留全部和弦伴奏（钢琴 / 完整还原）", "polyphonic")
     w.output_mode.setAccessibleName("输出模式")
     w.output_mode.setToolTip("简谱页只显示清晰的主旋律；选第二项时，点击演奏和导出 MIDI 会保留左右手和弦与伴奏")
+    w.output_mode.currentIndexChanged.connect(w._output_mode_changed)
     track_box.addWidget(w.output_mode)
 
     w.engine_picker = ComboBox()
@@ -396,6 +397,7 @@ def _tune_drawer(w):
     w.engine_picker.addItem("快速通用（速度快、兜底）", "basic")
     w.engine_picker.setAccessibleName("识别引擎")
     w.engine_picker.setToolTip("软件会自动挑选合适的 AI 模型；觉得不准时可以手动换一个对比试试")
+    w.engine_picker.currentIndexChanged.connect(w._sync_controls)
     track_box.addWidget(w.engine_picker)
 
     w.pitch_range = ComboBox()
@@ -405,6 +407,7 @@ def _tune_drawer(w):
     w.pitch_range.addItem("只要低音（贝斯 / 低沉旋律）", (36, 72))
     w.pitch_range.setAccessibleName("主旋律音域")
     w.pitch_range.setToolTip("如果识别结果总混进低沉的伴奏或鼓声，改成「只要高音」再重新生成")
+    w.pitch_range.currentIndexChanged.connect(w._pitch_range_changed)
     track_box.addWidget(w.pitch_range)
 
     w.dereverb_check = QCheckBox("消除回声和混响（古风/空灵/现场推荐）")

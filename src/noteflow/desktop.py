@@ -649,6 +649,21 @@ class MainWindow(QMainWindow):
             self._mark_dirty()
         self._sync_controls()
 
+    def _output_mode_changed(self):
+        if self.output_mode.currentData() == "polyphonic" and self.pitch_range.currentData() != (36, 96):
+            self.pitch_range.blockSignals(True)
+            self.pitch_range.setCurrentIndex(0)
+            self.pitch_range.blockSignals(False)
+            if self.media is not None:
+                self._status("已切换为完整和弦伴奏，声音高低已自动恢复为「自动」以保留低音声部。")
+        self._sync_controls()
+
+    def _pitch_range_changed(self):
+        if (self.media is not None and self.output_mode.currentData() == "polyphonic"
+                and self.pitch_range.currentData() != (36, 96)):
+            self._status("当前为完整和弦伴奏模式，过滤音域可能会裁掉部分和弦或低音。")
+        self._sync_controls()
+
     def _show_media(self, duration):
         length = f"{duration:.2f} 秒" if duration is not None else "时长待解码确认"
         self.source_label.setText(f"源音轨 · {length}")
@@ -1186,20 +1201,26 @@ class MainWindow(QMainWindow):
             self.instrument.blockSignals(False)
             options = project.analysis.options if project.analysis else AnalysisOptions()
             self._refresh_tracks(project.selected_track)
-            self.output_mode.setCurrentIndex(max(0, self.output_mode.findData(options.mode)))
-            self.engine_picker.setCurrentIndex(max(0, self.engine_picker.findData(options.engine)))
-            self.dereverb_check.setChecked(options.dereverb)
-            pitch_range = (options.pitch_min, options.pitch_max)
-            if options.track == "bass" and pitch_range in ((21, 96), (21, 72)):
-                pitch_range = (36, options.pitch_max)
-            if options.engine == "piano" and pitch_range == (21, 108):
-                pitch_range = (36, 96)
-            index = next((i for i in range(self.pitch_range.count())
-                          if tuple(self.pitch_range.itemData(i)) == pitch_range), -1)
-            if index < 0:
-                self.pitch_range.addItem(f"MIDI {options.pitch_min}–{options.pitch_max}", pitch_range)
-                index = self.pitch_range.count() - 1
-            self.pitch_range.setCurrentIndex(index)
+            for control in (self.output_mode, self.engine_picker, self.pitch_range):
+                control.blockSignals(True)
+            try:
+                self.output_mode.setCurrentIndex(max(0, self.output_mode.findData(options.mode)))
+                self.engine_picker.setCurrentIndex(max(0, self.engine_picker.findData(options.engine)))
+                self.dereverb_check.setChecked(options.dereverb)
+                pitch_range = (options.pitch_min, options.pitch_max)
+                if options.track == "bass" and pitch_range in ((21, 96), (21, 72)):
+                    pitch_range = (36, options.pitch_max)
+                if options.engine == "piano" and pitch_range == (21, 108):
+                    pitch_range = (36, 96)
+                index = next((i for i in range(self.pitch_range.count())
+                              if tuple(self.pitch_range.itemData(i)) == pitch_range), -1)
+                if index < 0:
+                    self.pitch_range.addItem(f"MIDI {options.pitch_min}–{options.pitch_max}", pitch_range)
+                    index = self.pitch_range.count() - 1
+                self.pitch_range.setCurrentIndex(index)
+            finally:
+                for control in (self.output_mode, self.engine_picker, self.pitch_range):
+                    control.blockSignals(False)
             if project.score:
                 self._publish_score(project.score)
             self._dirty = False
@@ -1619,10 +1640,11 @@ class MainWindow(QMainWindow):
 
     def show_help(self):
         QMessageBox.information(self, "使用说明",
+            "最适合纯钢琴独奏、流行人声/清唱与清晰单乐器独奏；复杂多乐器厚混音仅供参考。\n\n"
             "不懂乐理也能直接用，按这 4 步来就行：\n\n"
             "1. 拖进音频或视频：软件会自动把人声和伴奏拆开。在右侧挑一条你想扒的声音（可先点「试听」），其余保持「自动」，点「生成简谱」。\n"
             "2. 对照试听：在底部点「原曲」或「演奏」来回切换听效果，按空格键随时开始/暂停；直接点简谱里的数字就能从那个位置开始播。\n"
-            "3. 效果不太满意时：古风、空灵或现场录音回音重的，勾选「消除回声和混响」再重新生成；总混进低音咚咚声的，把声音高低改成「只要高音」；纯钢琴曲可以试试「保留全部和弦伴奏」。\n"
+            "3. 效果不太满意时：古风、空灵或现场录音回音重的，勾选「消除回声和混响」再重新生成；人声碎音较多时可切换「纯人声专用」；纯钢琴曲可以试试「保留全部和弦伴奏」；主旋律模式混进低音咚咚声时，把声音高低改成「只要高音」。\n"
             "4. 保存和导出：右上角「导出」可保存简谱文字（TXT）、MIDI 或演奏音频（WAV）；按 Ctrl+S 可保存项目以后接着改。\n\n"
             f"单文件最大 1 GB，最长支持 {MAX_SECONDS // 60} 分钟（{MAX_SECONDS} 秒）。")
 

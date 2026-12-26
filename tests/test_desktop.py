@@ -972,3 +972,21 @@ def test_desktop_polyphonic_mode_engine_selection_and_project_roundtrip(app, win
     assert len(window.score.playback_notes) == 3
     assert any(n.program == 48 for n in window.score.playback_notes)
     assert window.pitch_range.currentData() == (36, 96)
+
+
+def test_polyphonic_mode_resets_conflicting_pitch_range(app, window, tmp_path):
+    wav = tmp_path / "piano.wav"
+    write_wave(wav, 2, [(0, 1, 60)])
+    window._imported((MediaInfo(wav, 0, "pcm_s16le", "wav", 2.0),))
+    select_track(window, "original")
+
+    window.pitch_range.setCurrentIndex(1)  # 只要高音 (60, 96)
+    assert window.pitch_range.currentData() == (60, 96)
+
+    window.output_mode.setCurrentIndex(window.output_mode.findData("polyphonic"))
+    assert window.pitch_range.currentData() == (36, 96)
+    assert "自动恢复" in window.status.text()
+
+    window.pitch_range.setCurrentIndex(1)
+    assert window.pitch_range.currentData() == (60, 96)
+    assert "可能" in window.status.text()

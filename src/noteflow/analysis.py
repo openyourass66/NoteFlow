@@ -78,7 +78,7 @@ def analyze_media(
         check_cancelled(cancel)
         if (effective_options.engine == "auto" and inf_py
                 and effective_options.target == "instrument"
-                and effective_options.track == "original"
+                and effective_options.track in ("original", "other", "accompaniment")
                 and resolved != "piano" and find_model("piano") is not None
                 and looks_like_solo_piano(audio.path)):
             resolved = "piano"
