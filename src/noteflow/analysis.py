@@ -8,13 +8,13 @@ from threading import Event
 
 from .engines import ENGINE_LABELS, ENGINE_SAMPLE_RATES, find_model, looks_like_solo_piano, resolve_engine, transcribe_with_engine
 from .errors import NoteFlowError
-from .media import MediaInfo, decode_mono, normalize, probe
+from .media import MediaInfo, decode_mono, decode_original, normalize, probe
 from .notes import NoteEvent
 from .options import AnalysisOptions, UncertainRegion
 from .process import check_cancelled
 from .rhythm import BeatEstimate, estimate
 from .score import monophonic
-from .separation import Stems, separate
+from .separation import Stems, dereverb_audio, separate
 from .transcription import refine_octaves, transcribe, transcribe_melody
 from .melody import clean_vocal_notes
 
@@ -54,14 +54,22 @@ def analyze_media(
 ) -> AnalysisResult:
     inf_py = inference_python or pitch_python
     effective_options = options or AnalysisOptions()
+    if effective_options.dereverb and not inf_py:
+        raise NoteFlowError("TOOL_NOT_FOUND", "dereverb", "开启消除混响需要先在工具设置中配置 GPU 推理环境 Python。")
     polyphonic = effective_options.mode == "polyphonic"
     resolved = resolve_engine(effective_options, inference_python=inf_py)
     basic_melody = resolved == "basic" and melody_only and not polyphonic
     with TemporaryDirectory(prefix="noteflow-", dir=workdir) as directory:
         directory = Path(directory)
+        source = MediaInfo(vocals, 0, "pcm_s16le", "wav") if vocals is not None else media
+        if effective_options.dereverb:
+            if progress:
+                progress("正在消除回声与混响…")
+            decoded = decode_original(source, directory / "dereverb-input.wav", ffmpeg, cancel)
+            dry = dereverb_audio(decoded, directory / "dry.wav", python=inf_py, ffmpeg=ffmpeg, cancel=cancel)
+            source = MediaInfo(dry, 0, "pcm_s16le", "wav")
         if progress:
             progress("正在解码音轨…")
-        source = MediaInfo(vocals, 0, "pcm_s16le", "wav") if vocals is not None else media
         center_focus = effective_options.center_focus
         auto_center = (melody_only and not polyphonic and resolved not in ("piano", "multi")
                        and effective_options.lead_mode == "auto")

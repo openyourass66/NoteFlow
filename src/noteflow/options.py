@@ -19,6 +19,7 @@ class AnalysisOptions:
     center_focus: bool = False
     mode: str = "melody"
     engine: str = "auto"
+    dereverb: bool = False
 
     def __post_init__(self):
         if self.target not in ("instrument", "vocal"):
@@ -37,6 +38,8 @@ class AnalysisOptions:
             raise ValueError("请选择有效的输出模式。")
         if self.engine not in ENGINES:
             raise ValueError("请选择有效的识别引擎。")
+        if type(self.dereverb) is not bool:
+            raise ValueError("消除混响开关无效。")
 
     @property
     def track(self) -> str:

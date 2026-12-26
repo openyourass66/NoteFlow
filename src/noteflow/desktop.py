@@ -35,7 +35,7 @@ from .process import Cancelled, check_cancelled
 from .project import Project, load_project, save_project
 from .notes import NoteEvent
 from .score import Score, ScoreSettings, build_score, rekey
-from .separation import MODEL_6S, STEM_LABELS, Stems, select_best_track, separate
+from .separation import MODEL_6S, ROFORMER_VOCAL_MODEL, STEM_LABELS, Stems, find_separator_model, select_best_track, separate
 from .synthesis import render_preview
 from .review import STATUS_TEXT
 from .review_edit import apply_manual, load_report
@@ -191,10 +191,10 @@ class MainWindow(QMainWindow):
         self.cloud_settings_action.setEnabled(not busy)
         has_review = self._review_result is not None
         self.review_button.setEnabled(ready and (bool(self.score.melody) or has_review) and not busy)
-        self.review_button.setText("音频复核 · 有结果" if has_review else "音频复核…")
+        self.review_button.setText("AI 帮查错音 · 有结果" if has_review else "AI 帮查错音…")
         self.review_button.setProperty("hasReview", has_review)
         repolish(self.review_button)
-        self.review_button.setToolTip("继续查看上次复核结果" if has_review else "对照原曲和演奏进行云端复核")
+        self.review_button.setToolTip("继续查看上次 AI 查错结果" if has_review else "对照原曲和演奏，让云端模型帮你找出可能错的片段")
         self.review_report_action.setEnabled(self._review_result is not None and not busy)
         self.review_import_action.setEnabled(ready and not busy)
         selected = self.analysis_input.currentData()
@@ -210,6 +210,8 @@ class MainWindow(QMainWindow):
                 tags.append(ENGINE_LABELS.get(engine, engine))
             if mode == "polyphonic":
                 tags.append("复调")
+            if self.dereverb_check.isChecked():
+                tags.append("去混响")
             if tags:
                 pill += " · " + " / ".join(tags)
             self.source_pill.setText(pill)
@@ -220,7 +222,7 @@ class MainWindow(QMainWindow):
         self.tune_toggle.setEnabled(has_media)
         self.generate_button.setText("重新生成简谱" if ready else "生成简谱")
         self.generate_button.setToolTip(
-            "按所选音轨重新识别主旋律 · Ctrl+G" if ready else "按所选音轨识别主旋律 · Ctrl+G"
+            "按所选声音重新识别主旋律 · Ctrl+G" if ready else "按所选声音识别主旋律 · Ctrl+G"
         )
         self.generate_button.setEnabled(media_ready and selected is not None)
         self.preview_track_button.setEnabled(media_ready and selected is not None)
@@ -232,6 +234,7 @@ class MainWindow(QMainWindow):
         self.output_mode.setEnabled(media_ready)
         self.engine_picker.setEnabled(media_ready)
         self.pitch_range.setEnabled(media_ready)
+        self.dereverb_check.setEnabled(media_ready)
         self.recent_menu.menuAction().setEnabled(not self._closing)
         self.note_table.setEnabled(ready and not busy)
         has_selection = bool(self._selected_rows())
@@ -679,7 +682,7 @@ class MainWindow(QMainWindow):
             vocal = selected == "vocals" or (selected == "original" and self.analysis is not None
                                              and self._analysis_vocals and self._review_stem() is None)
         options = AnalysisOptions("vocal" if vocal else "instrument", minimum, maximum, selected,
-                                  mode=mode, engine=engine)
+                                  mode=mode, engine=engine, dereverb=self.dereverb_check.isChecked())
         self._revision += 1
         revision = self._revision
         inference_python = tools.pitch_python
@@ -692,7 +695,7 @@ class MainWindow(QMainWindow):
             progress("正在生成简谱…")
             score = build_score(analysis.notes, ScoreSettings(analysis.beat.bpm, analysis.beat.first_beat_s),
                                 revision, polyphonic=options.mode == "polyphonic")
-            notice = f"有 {len(analysis.uncertain)} 处音高证据偏弱，可在音符编辑中对照试听。" if analysis.uncertain else ""
+            notice = f" 有 {len(analysis.uncertain)} 处软件不太确定，可在「音符编辑」里点「跳到拿不准的音」对照听一下。" if analysis.uncertain else ""
             return GeneratedScore(analysis, score, options.target == "vocal", notice)
 
         self._start("正在生成简谱…", generate, self._generated)
@@ -732,10 +735,10 @@ class MainWindow(QMainWindow):
             message = f"{source}简谱{engine_tag}，{len(score.measures)} 小节，{len(score.grid.notes)} 个音符。"
         warn = False
         if not calibrated:
-            message += "拍点证据不足，当前使用 120 BPM，请手动校准。"
+            message += " 没太听清节拍，暂时按中等速度（120）排谱，不影响播放。"
             warn = True
         if not score.polyphonic and (_overlap_fraction(score) if overlap is None else overlap) > HEAVY_OVERLAP:
-            message += "重叠音较多，可能含伴奏或和弦。"
+            message += " 同时响的声音较多，可能混进了伴奏；可在右侧试着选「只要高音」或换一条音轨。"
             warn = True
         if notice:
             warn = True
@@ -787,9 +790,11 @@ class MainWindow(QMainWindow):
         self._auto_generate_after_split = auto_generate
         media, tools = self.media, self.tools
         suffix = "，完成后自动生成简谱…" if auto_generate else "…"
-        label = (f"正在智能分离人声与乐器（6 轨）{suffix}"
-                 if tools.demucs_model == MODEL_6S
-                 else f"正在智能分离人声与伴奏{suffix}")
+        roformer = find_separator_model(ROFORMER_VOCAL_MODEL) is not None
+        if tools.demucs_model == MODEL_6S:
+            label = f"正在高精度分离人声与乐器（6 轨）{suffix}" if roformer else f"正在智能分离人声与乐器（6 轨）{suffix}"
+        else:
+            label = f"正在高精度分离人声与伴奏{suffix}" if roformer else f"正在智能分离人声与伴奏{suffix}"
         self._start(label,
                     lambda cancel, _: separate(media, destination, python=tools.demucs_python,
                                                ffmpeg=tools.ffmpeg, cancel=cancel, full=True,
@@ -1079,6 +1084,7 @@ class MainWindow(QMainWindow):
         self._refresh_tracks()
         self.output_mode.setCurrentIndex(0)
         self.engine_picker.setCurrentIndex(0)
+        self.dereverb_check.setChecked(False)
         while self.pitch_range.count() > 3:
             self.pitch_range.removeItem(3)
         self.pitch_range.setCurrentIndex(0)
@@ -1182,6 +1188,7 @@ class MainWindow(QMainWindow):
             self._refresh_tracks(project.selected_track)
             self.output_mode.setCurrentIndex(max(0, self.output_mode.findData(options.mode)))
             self.engine_picker.setCurrentIndex(max(0, self.engine_picker.findData(options.engine)))
+            self.dereverb_check.setChecked(options.dereverb)
             pitch_range = (options.pitch_min, options.pitch_max)
             if options.track == "bass" and pitch_range in ((21, 96), (21, 72)):
                 pitch_range = (36, options.pitch_max)
@@ -1612,11 +1619,12 @@ class MainWindow(QMainWindow):
 
     def show_help(self):
         QMessageBox.information(self, "使用说明",
-            "1. 把音频或视频拖入窗口，软件会读取多轨或自动分离人声与伴奏；在右侧「声音来源」中可试听并选择音轨、输出模式（主旋律简谱 / 完整复调还原）和识别引擎（自动 / 钢琴专用 / 歌声专用 / 通用多乐器 / 轻量通用），再点击「生成简谱」。\n"
-            "2. 在底部播放器点击「原曲」或「演奏」即可无缝对照试听，按 Space 随时开始或暂停，点击简谱音符可定位起播。\n"
-            "3. 如需切换其他乐器声部、调整音域、校准 BPM/调号或逐音编辑，点击右上角「微调」展开侧栏即可。\n"
-            "4. 点击右上角「导出」可保存为数字简谱 TXT、MIDI 或演奏音频 WAV；Ctrl+S 可保存 .noteflow 项目。\n\n"
-            f"媒体文件最大 1 GB，音轨最长 {MAX_SECONDS // 60} 分钟（{MAX_SECONDS} 秒）。")
+            "不懂乐理也能直接用，按这 4 步来就行：\n\n"
+            "1. 拖进音频或视频：软件会自动把人声和伴奏拆开。在右侧挑一条你想扒的声音（可先点「试听」），其余保持「自动」，点「生成简谱」。\n"
+            "2. 对照试听：在底部点「原曲」或「演奏」来回切换听效果，按空格键随时开始/暂停；直接点简谱里的数字就能从那个位置开始播。\n"
+            "3. 效果不太满意时：古风、空灵或现场录音回音重的，勾选「消除回声和混响」再重新生成；总混进低音咚咚声的，把声音高低改成「只要高音」；纯钢琴曲可以试试「保留全部和弦伴奏」。\n"
+            "4. 保存和导出：右上角「导出」可保存简谱文字（TXT）、MIDI 或演奏音频（WAV）；按 Ctrl+S 可保存项目以后接着改。\n\n"
+            f"单文件最大 1 GB，最长支持 {MAX_SECONDS // 60} 分钟（{MAX_SECONDS} 秒）。")
 
     def closeEvent(self, event):
         if self._thread is not None:

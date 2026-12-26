@@ -218,6 +218,33 @@ QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled, QPlainTextEdit:d
     color: ${disabled};
     background: ${surface};
 }
+QCheckBox {
+    color: ${text};
+    spacing: 8px;
+    font-size: 12px;
+    padding: 4px 2px;
+}
+QCheckBox:disabled {
+    color: ${disabled};
+}
+QCheckBox::indicator {
+    width: 16px;
+    height: 16px;
+    border-radius: 4px;
+    border: 1px solid ${line_strong};
+    background: ${control};
+}
+QCheckBox::indicator:hover {
+    border-color: ${accent};
+}
+QCheckBox::indicator:checked {
+    background: ${accent};
+    border-color: ${accent};
+}
+QCheckBox::indicator:disabled {
+    background: ${surface};
+    border-color: ${line};
+}
 
 /* Buttons */
 QPushButton {

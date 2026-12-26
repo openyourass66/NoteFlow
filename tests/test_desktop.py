@@ -928,13 +928,15 @@ def test_desktop_polyphonic_mode_engine_selection_and_project_roundtrip(app, win
     select_track(window, "original")
     window.output_mode.setCurrentIndex(window.output_mode.findData("polyphonic"))
     window.engine_picker.setCurrentIndex(window.engine_picker.findData("piano"))
+    window.dereverb_check.setChecked(True)
     window._sync_controls()
     assert "钢琴专用" in window.source_pill.text()
     assert "复调" in window.source_pill.text()
+    assert "去混响" in window.source_pill.text()
 
     window.generate()
     wait_for(app, lambda: window._thread is None and window.score is not None)
-    assert captured["options"] == AnalysisOptions("instrument", 21, 108, "original", mode="polyphonic", engine="piano")
+    assert captured["options"] == AnalysisOptions("instrument", 21, 108, "original", mode="polyphonic", engine="piano", dereverb=True)
     assert window.score.polyphonic is True
     assert len(window.score.playback_notes) == 3
     assert window.note_table.rowCount() == 3

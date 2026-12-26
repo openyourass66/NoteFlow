@@ -1,5 +1,6 @@
-"""Split a selected audio stream with an external Demucs environment."""
+"""Split and clean selected audio streams with external inference environments."""
 
+import sys
 import wave
 from dataclasses import dataclass
 from pathlib import Path
@@ -8,16 +9,104 @@ from threading import Event
 
 from .errors import NoteFlowError
 from .media import MediaInfo, decode_original
-from .process import check_cancelled, run_tool
+from .process import Cancelled, check_cancelled, run_tool
 
 MODEL = "htdemucs"
 MODEL_6S = "htdemucs_6s"
 DEMUCS_MODELS = (MODEL, MODEL_6S)
+ROFORMER_VOCAL_MODEL = "vocals_mel_band_roformer.ckpt"
+DEREVERB_MODEL = "UVR-DeEcho-DeReverb.pth"
 STEM_RATE = 44100
 STEM_LABELS = {"vocals": "人声", "piano": "钢琴", "guitar": "吉他",
                "bass": "贝斯", "drums": "鼓", "other": "其他乐器", "accompaniment": "伴奏"}
 FOUR_STEM_KEYS = frozenset({"vocals", "bass", "drums", "other", "accompaniment"})
 SIX_STEM_KEYS = frozenset(STEM_LABELS)
+
+
+def find_separator_model(filename: str) -> Path | None:
+    from .engines import model_directories
+
+    return next((path for directory in model_directories()
+                 if (path := directory / "separator" / filename).is_file()), None)
+
+
+def default_separator_model_dir() -> Path:
+    from .engines import model_directories
+
+    return model_directories()[0] / "separator"
+
+
+def _run_separator(python: str, task: str, source: Path, output: Path, model_dir: Path,
+                   model: str, ffmpeg: str, cancel: Event | None) -> None:
+    worker = Path(__file__).with_name("separator_worker.py")
+    if getattr(sys, "frozen", False) and not worker.is_file():
+        from .engines import _frozen_repositories
+
+        candidates = (repo / "src" / "noteflow" / worker.name for repo in _frozen_repositories())
+        worker = next((path for path in candidates if path.is_file()), worker)
+    stage = "dereverb" if task == "dereverb" else "separate"
+    if not worker.is_file():
+        raise NoteFlowError("TOOL_NOT_FOUND", stage, "找不到独立音频处理脚本，请检查程序目录是否完整。")
+    run_tool(python, stage, 600, (
+        "-I", str(worker), task, str(source), str(output),
+        "--model-dir", str(model_dir), "--ffmpeg", ffmpeg, "--model", model,
+    ), cancel)
+
+
+def dereverb_audio(source: Path, destination: Path, *, python: str, ffmpeg: str = "ffmpeg",
+                   cancel: Event | None = None, model: str = DEREVERB_MODEL) -> Path:
+    if not python:
+        raise NoteFlowError("TOOL_NOT_FOUND", "dereverb", "开启消除混响需要先在工具设置中配置 GPU 推理环境 Python。")
+    checkpoint = find_separator_model(model)
+    model_dir = checkpoint.parent if checkpoint is not None else default_separator_model_dir()
+    with TemporaryDirectory(prefix="dereverb-", dir=destination.parent) as directory:
+        output = Path(directory)
+        _run_separator(python, "dereverb", source, output, model_dir, model, ffmpeg, cancel)
+        dry = output / "dry.wav"
+        try:
+            with wave.open(str(dry), "rb") as wav:
+                frames = wav.getnframes()
+                if (wav.getsampwidth() != 2 or frames <= 0 or wav.getframerate() <= 0
+                        or len(wav.readframes(frames)) != frames * wav.getnchannels() * 2):
+                    raise ValueError("Incomplete or invalid dry audio")
+            check_cancelled(cancel)
+            dry.replace(destination)
+        except (OSError, EOFError, ValueError, wave.Error) as exc:
+            raise NoteFlowError("DECODE_FAILED", "dereverb", "无法读取或保存消除混响后的音轨。") from exc
+    return destination
+
+
+def _enhance_vocals(mix: Path, vocals: Path, frames: int, work: Path,
+                    python: str, ffmpeg: str, cancel: Event | None) -> None:
+    try:
+        model = find_separator_model(ROFORMER_VOCAL_MODEL)
+        if model is None:
+            return
+        output = work / "roformer"
+        output.mkdir()
+        _run_separator(python, "vocals", mix, output, model.parent, model.name, ffmpeg, cancel)
+        candidate = output / "vocals.wav"
+        with wave.open(str(candidate), "rb") as wav:
+            count = wav.getnframes()
+            if (wav.getnchannels(), wav.getsampwidth(), wav.getframerate()) != (2, 2, STEM_RATE):
+                raise ValueError("Unexpected RoFormer PCM format")
+            # Correct up to 10 ms of trailing padding or truncation.
+            if count <= 0 or abs(count - frames) > STEM_RATE // 100:
+                raise ValueError("Misaligned RoFormer vocals")
+            pcm = wav.readframes(count)
+            if len(pcm) != count * 4:
+                raise ValueError("Incomplete RoFormer vocals")
+        if count != frames:
+            with wave.open(str(candidate), "wb") as wav:
+                wav.setparams((2, 2, STEM_RATE, frames, "NONE", "not compressed"))
+                wav.writeframes(pcm[:frames * 4].ljust(frames * 4, b"\0"))
+        check_cancelled(cancel)
+        candidate.replace(vocals)
+    except Cancelled:
+        raise
+    except Exception:
+        # Demucs already produced a validated vocal stem.
+        pass
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,7 +198,7 @@ def select_best_track(stems: Stems) -> str:
 
 def separate(media: MediaInfo, destination: Path, *, python: str, ffmpeg: str = "ffmpeg",
              cancel: Event | None = None, device: str = "auto", full: bool = False,
-             model: str = MODEL) -> Stems:
+             model: str = MODEL, enhance_vocals: bool = True) -> Stems:
     """Publish the validated stems together into a new directory owned by the caller."""
     if not python:
         raise NoteFlowError("TOOL_NOT_FOUND", "separate", "请在工具设置中选择已安装 Demucs 的 Python。")
@@ -156,6 +245,8 @@ def separate(media: MediaInfo, destination: Path, *, python: str, ffmpeg: str = 
                         2, 2, STEM_RATE, frames
                     ) or len(wav.readframes(frames)) != frames * 4:
                         raise ValueError("Incomplete or misaligned stem")
+            if enhance_vocals:
+                _enhance_vocals(mix, output / "vocals.wav", frames, work, python, ffmpeg, cancel)
             check_cancelled(cancel)
             output.rename(destination)
         except (OSError, EOFError, ValueError, wave.Error) as exc:
